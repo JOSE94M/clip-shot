@@ -1,0 +1,10 @@
+[package]
+name = "shot-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tiny-skia.workspace = true
+ttf-parser.workspace = true
+epaint_default_fonts.workspace = true

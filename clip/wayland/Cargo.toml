@@ -1,0 +1,15 @@
+[package]
+name = "clip-wayland"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clip-core.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-wlr.workspace = true
+wayland-protocols-misc.workspace = true
+cosmic-protocols.workspace = true
+rustix.workspace = true

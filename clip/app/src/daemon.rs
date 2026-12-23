@@ -1,0 +1,253 @@
+use crate::{keyring, tray};
+use anyhow::{Context, Result, bail};
+use clip_core::{Clip, ClipEvent, ClipboardBackend, Config, data_dir};
+use clip_ipc::{Reply, Request};
+use clip_storage::{Key, Store};
+use clip_wayland::WaylandClipboard;
+use std::{
+    io::Read,
+    net::Shutdown,
+    os::unix::net::UnixStream,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, SystemTime},
+};
+
+pub struct Daemon {
+    key: Key,
+    store: Mutex<Store>,
+    config: Mutex<(Option<SystemTime>, Config)>,
+    clipboard: Box<dyn ClipboardBackend>,
+    paused: AtomicBool,
+    /// Conexión de la ventana abierta, si la hay.
+    popup: Mutex<Option<UnixStream>>,
+    popup_closed: Condvar,
+    /// Última entrada copiada, para reponerla si su dueño se cierra.
+    last: Mutex<Option<i64>>,
+}
+
+pub fn run() -> Result<()> {
+    // Menos arenas de malloc: el demonio apenas reserva y así no retiene.
+    // SAFETY: se llama antes de crear ningún hilo.
+    unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
+
+    let _lock = match clip_ipc::lock()? {
+        Some(lock) => lock,
+        None => {
+            println!("clip-rs ya está en marcha.");
+            return Ok(());
+        }
+    };
+    let listener = clip_ipc::listen()?;
+    let config = Config::load()?;
+    let key = keyring::history_key().context("no se puede leer la clave del llavero del sistema")?;
+    let store = Store::open(&data_dir(), &key).with_context(|| {
+        format!("no se puede abrir el historial; si has perdido el llavero, borra {}", data_dir().display())
+    })?;
+    let (tx, events) = mpsc::channel();
+    let clipboard = WaylandClipboard::start(config.max_item_mb * 1024 * 1024, tx)?;
+    let daemon = Arc::new(Daemon {
+        key,
+        store: Mutex::new(store),
+        config: Mutex::new((modified(), config)),
+        clipboard: Box::new(clipboard),
+        paused: AtomicBool::new(false),
+        popup: Mutex::new(None),
+        popup_closed: Condvar::new(),
+        last: Mutex::new(None),
+    });
+
+    let server = daemon.clone();
+    std::thread::Builder::new().name("socket".into()).stack_size(256 * 1024).spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let d = server.clone();
+            let _ = std::thread::Builder::new().name("cliente".into()).spawn(move || {
+                let reply = d.serve(&stream).unwrap_or_else(|e| Reply { error: Some(format!("{e:#}")), ..d.status() });
+                let _ = clip_ipc::send(&stream, &reply);
+                trim();
+            });
+        }
+    })?;
+    tray::start(daemon.clone());
+
+    for event in events {
+        if let Err(e) = daemon.on_clipboard(event) {
+            eprintln!("no se ha guardado: {e:#}");
+        }
+        trim();
+    }
+    bail!("se ha perdido la conexión con el compositor");
+}
+
+/// Devuelve al sistema la memoria que dejan libre las imágenes.
+fn trim() {
+    // SAFETY: `malloc_trim` no tiene precondiciones.
+    unsafe { libc::malloc_trim(0) };
+}
+
+fn modified() -> Option<SystemTime> {
+    std::fs::metadata(Config::path()).and_then(|m| m.modified()).ok()
+}
+
+impl Daemon {
+    /// Configuración al día: se relee si el archivo ha cambiado.
+    fn config(&self) -> Config {
+        let mut guard = self.config.lock().unwrap();
+        let stamp = modified();
+        if stamp != guard.0 {
+            guard.0 = stamp;
+            match Config::load() {
+                Ok(c) => guard.1 = c,
+                Err(e) => eprintln!("se mantiene la configuración anterior: {e:#}"),
+            }
+        }
+        guard.1.clone()
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn clear(&self) -> Result<()> {
+        self.store.lock().unwrap().clear()
+    }
+
+    fn status(&self) -> Reply {
+        let count = self.store.lock().unwrap().count().unwrap_or(0);
+        Reply { paused: self.paused(), count, ..Default::default() }
+    }
+
+    fn save(&self, clip: &Clip, source: Option<&str>, secret: bool) -> Result<i64> {
+        let config = self.config();
+        let mut store = self.store.lock().unwrap();
+        let id = store.add(clip, source, secret)?;
+        store.prune(config.max_items, config.max_total_mb * 1024 * 1024)?;
+        // Los gestores de contraseñas vacían el portapapeles a los pocos segundos:
+        // no hay que volver a ponerla.
+        *self.last.lock().unwrap() = (!secret).then_some(id);
+        Ok(id)
+    }
+
+    fn on_clipboard(self: &Arc<Self>, event: ClipEvent) -> Result<()> {
+        match event {
+            ClipEvent::Copied { clip, app, secret } => {
+                let config = self.config();
+                let secret = secret || config.is_password_app(app.as_deref());
+                if self.paused() || config.is_excluded(app.as_deref()) || secret && !config.save_passwords {
+                    *self.last.lock().unwrap() = None;
+                    return Ok(());
+                }
+                self.save(&clip, app.as_deref(), secret)?;
+            }
+            ClipEvent::Ignored => *self.last.lock().unwrap() = None,
+            ClipEvent::Cleared => {
+                let last = *self.last.lock().unwrap();
+                if let Some(id) = last {
+                    self.offer(id, false)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Toma el portapapeles con una entrada. El contenido no se queda en
+    /// memoria: se lee del disco cada vez que alguien pega.
+    fn offer(self: &Arc<Self>, id: i64, plain: bool) -> Result<()> {
+        let clip = self.store.lock().unwrap().get(id)?.context("esa entrada ya no existe")?;
+        let mimes = clip.mimes(plain);
+        let weak = Arc::downgrade(self);
+        let provider = move |mime: &str| {
+            let clip = weak.upgrade().and_then(|d| d.store.lock().unwrap().get(id).ok().flatten());
+            clip.map(|c| c.data(mime)).unwrap_or_default()
+        };
+        self.clipboard.set(mimes, Arc::new(provider))
+    }
+
+    fn serve(self: &Arc<Self>, stream: &UnixStream) -> Result<Reply> {
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        match clip_ipc::recv::<Request>(stream)? {
+            Request::Toggle => return self.toggle(stream),
+            Request::Push { mime, source, len } => {
+                if !matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/webp") {
+                    bail!("tipo no admitido: {mime}");
+                }
+                if len > self.config().max_item_mb * 1024 * 1024 {
+                    bail!("la imagen supera el tamaño máximo configurado");
+                }
+                let mut bytes = Vec::new();
+                stream.take(len).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 != len {
+                    bail!("la imagen ha llegado incompleta");
+                }
+                if self.paused() {
+                    bail!("clip-rs está en pausa");
+                }
+                let id = self.save(&Clip::Image { mime, bytes }, Some(&source), false)?;
+                self.offer(id, false)?;
+            }
+            Request::Activate { id, plain, paste } => {
+                self.store.lock().unwrap().touch(id)?;
+                *self.last.lock().unwrap() = Some(id);
+                self.offer(id, plain)?;
+                if paste {
+                    let d = self.clone();
+                    std::thread::spawn(move || d.paste_after_popup());
+                }
+            }
+            Request::Pin { id, pinned } => self.store.lock().unwrap().set_pinned(id, pinned)?,
+            Request::Delete { id } => self.store.lock().unwrap().delete(id)?,
+            Request::Clear => self.clear()?,
+            Request::Pause { paused } => self.set_paused(paused.unwrap_or(!self.paused())),
+            Request::Status => {}
+        }
+        Ok(self.status())
+    }
+
+    fn toggle(&self, stream: &UnixStream) -> Result<Reply> {
+        {
+            let mut popup = self.popup.lock().unwrap();
+            if let Some(open) = popup.take() {
+                let _ = open.shutdown(Shutdown::Both);
+                return Ok(self.status());
+            }
+            *popup = Some(stream.try_clone()?);
+        }
+        clip_ipc::send(stream, &Reply { open: true, key: Some(self.key), ..self.status() })?;
+        // La conexión vive lo que viva la ventana.
+        stream.set_read_timeout(None)?;
+        let _ = (&*stream).read(&mut [0]);
+        let mut popup = self.popup.lock().unwrap();
+        // Si ya la cerró otro `toggle`, puede haber una ventana nueva: no tocarla.
+        if popup.as_ref().is_some_and(|p| same_socket(p, stream)) {
+            *popup = None;
+        }
+        self.popup_closed.notify_all();
+        Ok(self.status())
+    }
+
+    /// Espera a que la ventana desaparezca y el foco vuelva a su sitio.
+    fn paste_after_popup(&self) {
+        let guard = self.popup.lock().unwrap();
+        let _ = self.popup_closed.wait_timeout_while(guard, Duration::from_millis(500), |p| p.is_some());
+        // La ventana no termina hasta soltar el teclado; este margen es para que
+        // la aplicación procese que vuelve a tener el foco.
+        std::thread::sleep(Duration::from_millis(15));
+        let app = self.clipboard.focused_app();
+        if let Err(e) = self.clipboard.paste(self.config().is_terminal(app.as_deref())) {
+            eprintln!("no se ha podido pegar: {e:#}");
+        }
+    }
+}
+
+fn same_socket(a: &UnixStream, b: &UnixStream) -> bool {
+    use rustix::fs::fstat;
+    matches!((fstat(a), fstat(b)), (Ok(x), Ok(y)) if x.st_ino == y.st_ino)
+}

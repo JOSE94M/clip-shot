@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=clip-rs
+Comment=Historial del portapapeles
+Exec=/usr/bin/clip-rs daemon
+Icon=edit-paste
+NoDisplay=true
+X-systemd-skip=true

@@ -1,0 +1,37 @@
+# Paquete local: ejecutar «makepkg -si» dentro de esta carpeta.
+# Para publicarlo en AUR hay que añadir la URL del repositorio en `source`.
+pkgbase=clip-shot
+pkgname=(clip-rs shot-rs)
+pkgver=0.2.0
+pkgrel=1
+arch=(x86_64)
+license=(MIT)
+makedepends=(cargo)
+options=(!lto)
+_root="$startdir/.."
+
+build() {
+    cd "$_root"
+    cargo build --release --locked --target-dir "$srcdir/target"
+}
+
+_install() {
+    install -Dm755 "$srcdir/target/release/$1" "$pkgdir/usr/bin/$1"
+    install -Dm644 "$_root/packaging/$1.desktop" "$pkgdir/usr/share/applications/$1.desktop"
+    install -Dm644 "$_root/packaging/icons/$1.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/$1.svg"
+    install -Dm644 "$_root/LICENSE" "$pkgdir/usr/share/licenses/$1/LICENSE"
+}
+
+package_clip-rs() {
+    pkgdesc="Historial del portapapeles nativo para Wayland"
+    depends=(gcc-libs libxkbcommon)
+    optdepends=("shot-rs: capturas de pantalla" "gnome-keyring: guardar la clave del historial")
+    _install clip-rs
+}
+
+package_shot-rs() {
+    pkgdesc="Capturas de pantalla con anotaciones para Wayland"
+    depends=(gcc-libs libxkbcommon)
+    optdepends=("clip-rs: historial del portapapeles" "xdg-utils: abrir la captura guardada")
+    _install shot-rs
+}

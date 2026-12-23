@@ -1,0 +1,15 @@
+[package]
+name = "shot-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-wlr.workspace = true
+cosmic-protocols.workspace = true
+rustix.workspace = true
+image.workspace = true
+zbus.workspace = true

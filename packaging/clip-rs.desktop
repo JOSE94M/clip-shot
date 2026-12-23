@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Historial del portapapeles (clip-rs)
+Comment=Busca y pega lo que has copiado
+Exec=/usr/bin/clip-rs toggle
+Icon=clip-rs
+Categories=Utility;

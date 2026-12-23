@@ -1,0 +1,18 @@
+[package]
+name = "clip-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clip-core.workspace = true
+clip-storage.workspace = true
+clip-ipc.workspace = true
+clip-wayland.workspace = true
+clip-ui.workspace = true
+ui-kit.workspace = true
+ksni.workspace = true
+libc.workspace = true
+zbus.workspace = true
+rustix.workspace = true

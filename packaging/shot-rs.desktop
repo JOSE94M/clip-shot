@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Capturar pantalla (shot-rs)
+Comment=Captura una zona, anótala y cópiala
+Exec=/usr/bin/shot-rs region
+Icon=shot-rs
+Categories=Utility;Graphics;
+Actions=window;settings;
+
+[Desktop Action window]
+Name=Capturar la ventana activa
+Exec=/usr/bin/shot-rs window
+
+[Desktop Action settings]
+Name=Ajustes
+Exec=/usr/bin/shot-rs settings
