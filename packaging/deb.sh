@@ -1,13 +1,17 @@
 #!/bin/bash
-# Crea los paquetes de clip-rs, shot-rs y clock-rs en dist/. No necesita sudo.
+# Crea los paquetes en dist/. No necesita sudo. Con nombres detrás, solo esos:
+# ./packaging/deb.sh files-rs
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
 arch=$(dpkg --print-architecture)
-cargo build --release --locked
+apps=("$@")
+[ $# -gt 0 ] || apps=(clip-rs shot-rs clock-rs files-rs)
+cargo build --release --locked "${apps[@]/#/--package=}"
 mkdir -p dist
 
 package() { # nombre, descripción, recomendados
+    [[ " ${apps[*]} " == *" $1 "* ]] || return 0
     local root
     root=$(mktemp -d)
     chmod 755 "$root"
@@ -15,6 +19,10 @@ package() { # nombre, descripción, recomendados
     install -Dm644 "packaging/$1.desktop" "$root/usr/share/applications/$1.desktop"
     install -Dm644 "packaging/icons/$1.svg" "$root/usr/share/icons/hicolor/scalable/apps/$1.svg"
     install -Dm644 LICENSE "$root/usr/share/doc/$1/copyright"
+    # clip-rs se crea el suyo con «clip-rs autostart on».
+    if [ "$1" = files-rs ]; then
+        install -Dm644 packaging/files-rs.service "$root/usr/lib/systemd/user/files-rs.service"
+    fi
     mkdir -p "$root/DEBIAN"
     cat > "$root/DEBIAN/control" <<CONTROL
 Package: $1
@@ -34,3 +42,4 @@ CONTROL
 package clip-rs "Historial del portapapeles nativo para Wayland" "gnome-keyring | kwalletmanager, shot-rs"
 package shot-rs "Capturas de pantalla con anotaciones para Wayland" "clip-rs, xdg-utils"
 package clock-rs "Cuentas atrás y alarmas para Wayland" "sound-theme-freedesktop, pipewire-bin | pulseaudio-utils"
+package files-rs "Gestor de archivos ligero para Wayland" "7zip, pigz, zstd, poppler-utils, ffmpeg, udisks2, libglib2.0-bin"

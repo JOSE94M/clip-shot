@@ -1,0 +1,11 @@
+[Unit]
+Description=«Mostrar en la carpeta» (files-rs)
+
+[Service]
+ExecStart=/usr/bin/files-rs service
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

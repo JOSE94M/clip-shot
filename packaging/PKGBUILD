@@ -1,7 +1,7 @@
 # Paquete local: ejecutar «makepkg -si» dentro de esta carpeta.
 # Para publicarlo en AUR hay que añadir la URL del repositorio en `source`.
 pkgbase=clip-shot
-pkgname=(clip-rs shot-rs clock-rs)
+pkgname=(clip-rs shot-rs clock-rs files-rs)
 pkgver=0.6.0
 pkgrel=1
 arch=(x86_64)
@@ -41,4 +41,13 @@ package_clock-rs() {
     depends=(gcc-libs libxkbcommon systemd)
     optdepends=("sound-theme-freedesktop: sonido de los avisos" "pipewire: reproducir el sonido")
     _install clock-rs
+}
+
+package_files-rs() {
+    pkgdesc="Gestor de archivos ligero para Wayland"
+    depends=(gcc-libs libxkbcommon systemd)
+    optdepends=("7zip: comprimir y extraer zip y 7z" "unrar: extraer rar" "pigz: comprimir más rápido"
+        "poppler: miniaturas de PDF" "ffmpeg: miniaturas de vídeo" "udisks2: discos USB" "gvfs: carpetas de red")
+    _install files-rs
+    install -Dm644 "$_root/packaging/files-rs.service" "$pkgdir/usr/lib/systemd/user/files-rs.service"
 }

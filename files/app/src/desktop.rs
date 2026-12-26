@@ -21,6 +21,10 @@ const UNIT: &str = "files-rs.service";
 const NAME: &str = "org.freedesktop.FileManager1";
 const SECTION: &str = "[Default Applications]";
 const FOLDERS: &str = "inode/directory";
+/// Donde lo deja el paquete, que ya trae su entrada en el menú y su servicio.
+const INSTALLED: &str = "/usr/bin/files-rs";
+const ENTRY: &str = include_str!("../../../packaging/files-rs.desktop");
+const SERVICE: &str = include_str!("../../../packaging/files-rs.service");
 
 /// Quién abre ahora las carpetas: si es files-rs y, si no, cómo se llama.
 pub fn opens_folders() -> (bool, Option<String>) {
@@ -33,31 +37,55 @@ pub fn set_default(on: bool) -> Result<()> {
     let config = places::xdg("XDG_CONFIG_HOME", ".config");
     let app = places::xdg("XDG_DATA_HOME", ".local/share").join("applications").join(ID);
     let unit = config.join("systemd/user").join(UNIT);
-    if !on {
-        edit_lists(&config, without_us)?;
-        let _ = systemctl(&["disable", "--now", UNIT]);
+    let remove = || {
         for path in [&app, &unit] {
             if path.try_exists()? {
                 fs::remove_file(path)?;
             }
         }
+        anyhow::Ok(())
+    };
+    if !on {
+        edit_lists(&config, without_us)?;
+        let _ = systemctl(&["disable", "--now", UNIT]);
+        remove()?;
         let _ = systemctl(&["daemon-reload"]);
         return Ok(());
     }
     let exe = program()?;
-    // `xdg-open` no entiende las comillas: solo si hacen falta.
-    let plain = exe.chars().all(|c| c.is_alphanumeric() || "/._-+".contains(c));
-    let exec = if plain { exe.clone() } else { format!("\"{exe}\"") };
-    replace(&app, &format!("[Desktop Entry]\nType=Application\nName=Archivos (files-rs)\nComment=Gestor de archivos\nTryExec={exe}\nExec={exec} %F\nIcon=system-file-manager\nCategories=Utility;FileManager;\nMimeType={FOLDERS};\nStartupWMClass=files-rs\n"))?;
-    // Con `default.target` arranca antes que el escritorio: COSMIC se queda
-    // con el nombre al entrar en la sesión, y ya no lo suelta.
-    replace(&unit, &format!("[Unit]\nDescription=«Mostrar en la carpeta» (files-rs)\n\n[Service]\nExecStart={exec} service\nRestart=on-failure\nRestartSec=2\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n"))?;
+    if exe == INSTALLED {
+        // Los de una copia suelta de antes taparían los del paquete.
+        remove()?;
+    } else {
+        replace(&app, &entry(&exe))?;
+        // Con `default.target` arranca antes que el escritorio: COSMIC se queda
+        // con el nombre al entrar en la sesión, y ya no lo suelta.
+        replace(&unit, &SERVICE.replace(INSTALLED, &quoted(&exe)))?;
+    }
     edit_lists(&config, with_us)?;
     systemctl(&["daemon-reload"])
         .and_then(|_| systemctl(&["enable", UNIT]))
         // Si ya estaba en marcha, que sea con este programa.
         .and_then(|_| systemctl(&["restart", UNIT]))
         .context("Las carpetas ya se abren aquí, pero «Mostrar en la carpeta» no")
+}
+
+/// `xdg-open` no entiende las comillas: solo si hacen falta.
+fn quoted(exe: &str) -> String {
+    let plain = exe.chars().all(|c| c.is_alphanumeric() || "/._-+".contains(c));
+    if plain { exe.into() } else { format!("\"{exe}\"") }
+}
+
+/// La entrada del menú para una copia que no está instalada.
+fn entry(exe: &str) -> String {
+    let line = |text: &str| match text.split_once('=') {
+        Some(("TryExec", _)) => format!("TryExec={exe}\n"),
+        Some(("Exec", _)) => format!("Exec={} %F\n", quoted(exe)),
+        // El suyo solo lo pone el paquete.
+        Some(("Icon", _)) => "Icon=system-file-manager\n".into(),
+        _ => format!("{text}\n"),
+    };
+    ENTRY.lines().map(line).collect()
 }
 
 /// La ruta de este programa, si se puede escribir en esos archivos.
@@ -282,6 +310,16 @@ mod tests {
         assert_eq!((read("de-verdad").as_str(), read("cosmic-mimeapps.list").as_str()), (line, line));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 4, "sin restos");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn una_copia_suelta_se_apunta_a_si_misma() {
+        assert!(ENTRY.contains(&format!("Exec={INSTALLED} %F")) && SERVICE.contains(&format!("ExecStart={INSTALLED} service")));
+        assert!(ENTRY.contains(&format!("MimeType={FOLDERS};")));
+        let text = entry("/a b/files-rs");
+        assert!(text.contains("\nTryExec=/a b/files-rs\nExec=\"/a b/files-rs\" %F\nIcon=system-file-manager\n"));
+        assert!(!text.contains(INSTALLED));
+        assert!(entry("/a/files-rs").contains("\nExec=/a/files-rs %F\n"));
     }
 
     #[test]
