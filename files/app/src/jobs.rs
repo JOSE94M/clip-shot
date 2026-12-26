@@ -78,6 +78,18 @@ impl Job {
         self.started.elapsed() < Duration::from_secs(5)
     }
 
+    /// Lee o escribe algo de `disk`.
+    pub fn touches(&self, disk: &Path) -> bool {
+        self.steps.iter().any(|step| match step {
+            Operation::Rename { from, to } | Operation::Copy { from, to } | Operation::Move { from, to } => {
+                from.starts_with(disk) || to.starts_with(disk)
+            }
+            Operation::CreateDir(p) | Operation::Trash(p) | Operation::Delete(p) | Operation::Restore(p) => p.starts_with(disk),
+            // No dice de dónde: por si acaso.
+            Operation::Undo(_) => true,
+        })
+    }
+
     pub fn total(&self) -> usize {
         self.steps.len()
     }

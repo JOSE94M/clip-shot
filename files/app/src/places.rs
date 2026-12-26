@@ -1,6 +1,9 @@
 //! Los sitios de la barra lateral: carpetas del usuario, favoritos y discos.
 
-use crate::look::{self, Icon};
+use crate::{
+    look::{self, Icon},
+    usb::{self, Volume},
+};
 use std::{
     ffi::OsString,
     fs,
@@ -14,6 +17,8 @@ pub struct Location {
     pub path: PathBuf,
     /// Empieza un grupo nuevo: lleva un hueco delante.
     pub first: bool,
+    /// Si es un disco que se puede quitar. Sin montar todavía no tiene carpeta.
+    pub volume: Option<Volume>,
 }
 
 pub fn home() -> PathBuf {
@@ -34,25 +39,42 @@ pub fn load() -> Vec<Location> {
     let disks = disks();
     let trash = trash().join("files");
 
-    let mut out = vec![Location { name: "Inicio".into(), icon: look::HOME, path: home, first: false }];
+    let mut out = vec![Location { name: "Inicio".into(), icon: look::HOME, path: home, first: false, volume: None }];
     let known = |out: &[Location], path: &Path| out.iter().any(|l| l.path == path);
     for (icon, path) in own {
         if path.is_dir() && !known(&out, &path) {
-            out.push(Location { name: name(&path), icon, path, first: false });
+            out.push(Location { name: name(&path), icon, path, first: false, volume: None });
         }
     }
     // De favoritos y discos no se mira si existen: una red caída tardaría en contestar.
     let marks = marks.into_iter().map(|(path, label)| (look::STAR, label.unwrap_or_else(|| name(&path)), path));
-    let disks = disks.into_iter().map(|path| (look::DISK, name(&path), path));
-    let trash = trash.is_dir().then(|| (look::TRASH, "Papelera".to_string(), trash));
-    for group in [marks.collect::<Vec<_>>(), disks.collect(), trash.into_iter().collect()] {
+    let disks = disks.into_iter().map(|path| (look::DISK, name(&path), path)).collect::<Vec<_>>();
+    let has_trash = trash.is_dir();
+    let trash = has_trash.then(|| (look::TRASH, "Papelera".to_string(), trash));
+    for group in [marks.collect::<Vec<_>>(), disks, trash.into_iter().collect()] {
         let mut first = true;
         for (icon, name, path) in group {
             if !known(&out, &path) {
-                out.push(Location { name, icon, path, first });
+                out.push(Location { name, icon, path, first, volume: None });
                 first = false;
             }
         }
+    }
+    let mut waiting = vec![];
+    for volume in usb::volumes() {
+        match out.iter_mut().find(|l| volume.mount.as_ref() == Some(&l.path)) {
+            Some(place) if place.icon == look::DISK => (place.name, place.volume) = (volume.name.clone(), Some(volume)),
+            Some(place) => place.volume = Some(volume),
+            None if volume.mount.is_none() => waiting.push(volume),
+            None => {}
+        }
+    }
+    // Los que están sin montar, con los demás discos.
+    let at = out.iter().rposition(|l| l.icon == look::DISK).map(|i| i + 1);
+    let (at, mut first) = at.map_or((out.len() - usize::from(has_trash), true), |i| (i, false));
+    for (i, volume) in waiting.into_iter().enumerate() {
+        out.insert(at + i, Location { name: volume.name.clone(), icon: look::DISK, path: PathBuf::new(), first, volume: Some(volume) });
+        first = false;
     }
     out
 }
@@ -117,10 +139,14 @@ pub fn trash() -> PathBuf {
     data.canonicalize().unwrap_or(data).join("Trash")
 }
 
+pub fn is_for_disks(mount: &Path) -> bool {
+    ["/media", "/run/media", "/mnt"].iter().any(|up| mount.starts_with(up) && mount != Path::new(up))
+}
+
 /// Discos conectados: lo montado donde los escritorios ponen los USB y demás.
 fn mounts(text: &str) -> Vec<PathBuf> {
     let mut out = all_mounts(text);
-    out.retain(|p| ["/media", "/run/media", "/mnt"].iter().any(|up| p.starts_with(up) && p != Path::new(up)));
+    out.retain(|p| is_for_disks(p));
     out.sort();
     out.dedup();
     out

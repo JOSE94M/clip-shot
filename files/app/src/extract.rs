@@ -2,9 +2,8 @@
 //! oculta al lado del archivo, fuera de la cual el núcleo no les deja escribir
 //! nada, y solo si todo va bien pasa a su sitio sin pisar lo que haya.
 
-use crate::{Waker, background};
+use crate::{Waker, background, confine};
 use anyhow::{Context as _, Result, bail, ensure};
-use landlock::{ABI, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr};
 use rustix::{
     fs::{CWD, RenameFlags, renameat_with},
     process::{Pid, Signal, kill_process_group},
@@ -179,7 +178,7 @@ fn run(tool: Tool, path: &Path, stem: &str, temp: &Path, done: &AtomicU32, cance
         command.stdout(Stdio::null());
     }
     command.current_dir(temp).stderr(Stdio::piped()).env("LC_ALL", "C.UTF-8").process_group(0);
-    let mut child = match confined(command, temp)? {
+    let mut child = match confine::writing_in(command, temp)? {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("Falta el programa «{name}». Se instala con: sudo apt install {package}"),
         other => other.with_context(|| format!("No se pudo abrir «{name}»"))?,
     };
@@ -242,23 +241,6 @@ fn kill(child: &mut Child) {
         let _ = kill_process_group(group, Signal::KILL);
     }
     let _ = child.kill();
-}
-
-/// Lanza la orden sin permiso para escribir fuera de `dir`, diga lo que diga el
-/// archivo. El límite es del hilo que la lanza y de lo que nazca de él: por eso
-/// lleva uno propio.
-fn confined(mut command: Command, dir: &Path) -> Result<std::io::Result<Child>> {
-    let writes = AccessFs::from_write(ABI::V5);
-    let rules = Ruleset::default()
-        .handle_access(writes)?
-        .create()?
-        .add_rule(PathBeneath::new(PathFd::new(dir)?, writes))?
-        .add_rule(PathBeneath::new(PathFd::new("/dev/null")?, AccessFs::WriteFile))?;
-    let start = move || -> Result<std::io::Result<Child>> {
-        rules.restrict_self()?;
-        Ok(command.spawn())
-    };
-    std::thread::spawn(start).join().unwrap_or_else(|_| bail!("No se ha podido preparar la extracción"))
 }
 
 fn listen(mut from: impl Read, mut hear: impl FnMut(&str)) {
@@ -396,7 +378,7 @@ P",
         let inside = dir.join("dentro");
         let mut command = Command::new("bash");
         command.args(["-c", "echo bien > a; echo malo > ../victima.txt; rm ../victima.txt; echo x > /dev/null"]).current_dir(&inside).stderr(Stdio::null());
-        assert!(confined(command, &inside).unwrap().unwrap().wait().unwrap().success());
+        assert!(confine::writing_in(command, &inside).unwrap().unwrap().wait().unwrap().success());
         assert_eq!(fs::read_to_string(dir.join("victima.txt")).unwrap(), "mio\n");
         assert_eq!(fs::read_to_string(inside.join("a")).unwrap(), "bien\n");
         // El límite era solo para ella.

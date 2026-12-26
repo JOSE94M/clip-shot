@@ -1,4 +1,5 @@
-//! Vista previa con la barra espaciadora: imagen o principio de un texto.
+//! Vista previa con la barra espaciadora: imagen, primera página, un momento
+//! del vídeo o principio de un texto.
 
 use crate::{Waker, background, folder::Kind, open::is_text, thumbs};
 use std::{
@@ -59,7 +60,7 @@ fn read(path: &Path, kind: Kind, max: [u32; 2]) -> Found {
         Ok(_) => return nothing("Esto no se puede previsualizar."),
         Err(_) => return nothing("El archivo ya no existe o no se puede leer."),
     }
-    if kind == Kind::Photo
+    if kind.is_media()
         && let Ok(image) = thumbs::fit(path, max)
     {
         return Found::Image(image);

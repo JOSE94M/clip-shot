@@ -16,6 +16,7 @@ use crate::{
     search::Search,
     settings::{Config, Outcome, Settings},
     thumbs::Thumbs,
+    usb::{self, Volume},
     view::{self, HEAD, PAD, View, label},
     watch::{Change, Watch, Watcher},
 };
@@ -88,6 +89,9 @@ pub enum Action {
     Properties,
     /// Descomprimir lo elegido donde está.
     Extract,
+    /// Montar un disco y abrirlo.
+    Mount(Volume),
+    Eject(Volume),
     Search,
     /// Pasa de buscar aquí a buscar en todo el equipo, o al revés.
     SearchWhole,
@@ -172,6 +176,23 @@ struct Choice {
     drawing: Option<Receiver<Vec<Option<ColorImage>>>>,
 }
 
+/// Un disco que se está expulsando, o que espera a que terminen con él.
+struct Ejecting {
+    volumes: Vec<Volume>,
+    result: Option<Receiver<Result<()>>>,
+}
+
+impl Ejecting {
+    fn name(&self) -> String {
+        let names: Vec<_> = self.volumes.iter().map(|v| format!("«{}»", v.name)).collect();
+        names.join(" y ")
+    }
+
+    fn has(&self, path: &Path) -> bool {
+        self.volumes.iter().filter_map(|v| v.mount.as_ref()).any(|m| path.starts_with(m))
+    }
+}
+
 pub struct Files {
     tabs: Vec<Tab>,
     current: usize,
@@ -190,6 +211,8 @@ pub struct Files {
     dialog: Option<Dialog>,
     jobs: Jobs,
     extracting: Vec<Extraction>,
+    mounting: Vec<Receiver<Result<PathBuf>>>,
+    ejecting: Vec<Ejecting>,
     /// «Hacer lo mismo con todos», en la pregunta que hay a la vista.
     same_for_all: bool,
     clipboard: Clipboard,
@@ -200,6 +223,8 @@ pub struct Files {
     landing: Option<String>,
     /// Avisa de que la papelera ha cambiado, también desde otro programa.
     trash_watch: Option<Watch>,
+    /// Avisa de que se conecta o se quita un disco, aunque no se monte.
+    disk_watch: Option<Watch>,
     choice: Option<Choice>,
     /// La ruta que se está escribiendo y si ya tiene el teclado.
     path: Option<(String, bool)>,
@@ -234,12 +259,15 @@ impl Files {
             dialog: None,
             jobs: Jobs::new(trash),
             extracting: vec![],
+            mounting: vec![],
+            ejecting: vec![],
             same_for_all: false,
             clipboard: Clipboard::accepting(&jobs::LISTS[1..]),
             paste_to: None,
             load: None,
             landing: None,
             trash_watch: None,
+            disk_watch: None,
             choice: None,
             path: None,
             opening: vec![],
@@ -250,6 +278,7 @@ impl Files {
             busy: true,
         };
         files.watch_trash();
+        files.disk_watch = files.watcher.add(Path::new("/dev/disk/by-uuid"));
         // Un archivo abre su carpeta y queda elegido.
         match start.parent().filter(|_| start.is_file()) {
             Some(dir) => {
@@ -422,6 +451,19 @@ impl Files {
                 let paths = self.selection().into_iter().filter(|p| extract::can(p)).collect::<Vec<_>>();
                 let waker = &self.waker;
                 self.extracting.extend(paths.into_iter().map(|p| Extraction::start(p, waker)));
+            }
+            Action::Mount(volume) => {
+                self.notice = Some(format!("Abriendo «{}»…", volume.name));
+                self.mounting.push(background(&self.waker, move || usb::mount(&volume)));
+            }
+            Action::Eject(volume) => {
+                let volumes = usb::together(&volume);
+                if volumes.is_empty() {
+                    self.places = places::load();
+                    self.notice = Some(format!("«{}» ya no está conectado.", volume.name));
+                } else if !self.ejecting.iter().any(|e| volumes.iter().any(|v| e.volumes.contains(v))) {
+                    self.ejecting.push(Ejecting { volumes, result: None });
+                }
             }
             Action::Search => {
                 let (hidden, waker) = (self.order.hidden, self.waker.clone());
@@ -670,6 +712,62 @@ impl Files {
         self.notice = job.summary(self.jobs.can_undo()).or(self.notice.take());
     }
 
+    /// Cierra lo que haya abierto de un disco que se va a quitar.
+    fn leave(&mut self, disk: &Ejecting) {
+        let current = self.current;
+        for i in 0..self.tabs.len() {
+            self.current = i;
+            let tab = self.tab();
+            // Buscar en todo el equipo también lo lee.
+            tab.search.take_if(|s| s.whole || disk.has(&s.from));
+            if disk.has(&tab.main.dir) {
+                self.go(Place::new(places::home()));
+            } else if tab.side.as_ref().is_some_and(|s| disk.has(&s.dir)) {
+                self.close_side();
+            }
+        }
+        self.select(current);
+        self.preview.take_if(|p| disk.has(&p.path));
+    }
+
+    fn eject(&mut self) {
+        for i in (0..self.ejecting.len()).rev() {
+            let mut disk = self.ejecting.remove(i);
+            let name = disk.name();
+            let result = match &disk.result {
+                Some(result) => {
+                    // Que pulsar otra cosa no borre el aviso.
+                    self.notice.get_or_insert_with(|| format!("Expulsando {name}… No lo quites todavía."));
+                    result.try_recv().ok()
+                }
+                None => {
+                    let used = |path: &Path| disk.has(path);
+                    let mounts = disk.volumes.iter().filter_map(|v| v.mount.as_deref()).collect::<Vec<_>>();
+                    let working = self.jobs.list.iter().any(|j| mounts.iter().any(|m| j.touches(m)));
+                    if working || self.extracting.iter().any(|e| used(&e.path)) {
+                        self.notice = Some(format!("{name} se expulsará al terminar lo que está en marcha."));
+                    } else {
+                        self.leave(&disk);
+                        self.notice = None;
+                        let volumes = disk.volumes.clone();
+                        disk.result = Some(background(&self.waker, move || usb::eject(&volumes)));
+                    }
+                    None
+                }
+            };
+            match result {
+                None => self.ejecting.insert(i, disk),
+                Some(result) => {
+                    self.places = places::load();
+                    self.notice = Some(match result {
+                        Ok(()) => format!("Ya puedes quitar {name}."),
+                        Err(e) => format!("No se ha podido expulsar {name}: {e:#}."),
+                    });
+                }
+            }
+        }
+    }
+
     /// Para lo que esté en marcha y espera a que recoja.
     pub fn stop(&mut self) {
         self.extracting.iter().for_each(Extraction::cancel);
@@ -705,11 +803,27 @@ impl Files {
                 Err(e) => format!("{e:#}."),
             });
         }
+        self.eject();
+        for i in (0..self.mounting.len()).rev() {
+            let Ok(result) = self.mounting[i].try_recv() else { continue };
+            self.mounting.remove(i);
+            self.places = places::load();
+            self.notice = match result {
+                Ok(dir) => {
+                    self.go(Place::new(dir));
+                    None
+                }
+                Err(e) => Some(format!("No se ha podido abrir: {e:#}.")),
+            };
+        }
         for change in self.changes.try_iter().collect::<Vec<_>>() {
             let id = match change {
                 Change::Folder(id) => {
                     if self.trash_watch.as_ref().is_some_and(|w| w.is(id)) {
                         self.jobs.forget_missing();
+                    }
+                    if self.disk_watch.as_ref().is_some_and(|w| w.is(id)) {
+                        self.places = places::load();
                     }
                     Some(id)
                 }
@@ -807,6 +921,7 @@ impl App for Files {
             ui.ctx().request_repaint_after(Duration::from_millis(60));
         }
         self.busy = reading || thumbs || changed || loading || choosing || !self.opening.is_empty();
+        self.busy |= !self.mounting.is_empty() || !self.ejecting.is_empty();
         self.busy |= searching || working || self.paste_to.is_some() || self.dialog.as_ref().is_some_and(Dialog::is_counting);
         if changed {
             ui.ctx().request_repaint();
@@ -963,7 +1078,7 @@ impl Files {
     fn sidebar(&mut self, ui: &mut Ui, area: Rect, pal: &Palette, actions: &mut Vec<Action>, targets: &mut Vec<(Rect, PathBuf)>) {
         let tab = &self.tabs[self.current];
         // «Inicio» contiene a las demás: manda la más concreta.
-        let inside = self.places.iter().filter(|l| tab.main.dir.starts_with(&l.path));
+        let inside = self.places.iter().filter(|l| l.path.is_absolute() && tab.main.dir.starts_with(&l.path));
         let here = inside.max_by_key(|l| l.path.components().count()).map(|l| &l.path);
         let list = area.with_max_y(area.bottom() - 64.0);
         let mut child = ui.new_child(UiBuilder::new().max_rect(list).id_salt("lugares"));
@@ -978,16 +1093,30 @@ impl Files {
                 let (row, _) = ui.allocate_exact_size(vec2(area.width(), 44.0), Sense::hover());
                 let rect = row.shrink2(vec2(10.0, 0.0));
                 let r = ui.interact(rect, Id::unique(("lugar", i)), Sense::CLICK);
-                targets.push((rect.intersect(list), place.path.clone()));
-                let (p, on) = (ui.painter(), here == Some(&place.path));
+                let mounted = place.volume.as_ref().is_none_or(|v| v.mount.is_some());
+                if mounted {
+                    targets.push((rect.intersect(list), place.path.clone()));
+                }
+                let (p, on) = (ui.painter(), mounted && here == Some(&place.path));
                 if on || r.hovered() {
                     p.rect_filled(rect, 10.0, pal.hover);
                 }
                 let at = Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(20.0, 20.0));
                 look::paint(p, at, place.icon, if on { pal.accent } else { pal.muted });
-                let name = rect.with_min_x(rect.left() + 44.0).with_max_x(rect.right() - 6.0);
-                label(p, name, &place.name, 14.5, pal.text, Align::Min);
-                if r.clicked() {
+                let removable = place.volume.as_ref().filter(|_| mounted);
+                let name = rect.with_min_x(rect.left() + 44.0).with_max_x(rect.right() - if removable.is_some() { 42.0 } else { 6.0 });
+                label(p, name, &place.name, 14.5, if mounted { pal.text } else { pal.muted }, Align::Min);
+                if let Some(volume) = removable {
+                    let button = view::icon_button(ui, pos2(rect.right() - 20.0, rect.center().y), look::EJECT, &format!("expulsar {i}"), pal, true);
+                    if button.on_hover_text("Expulsar").clicked() {
+                        actions.push(Action::Eject(volume.clone()));
+                    }
+                }
+                if let Some(volume) = place.volume.as_ref().filter(|_| !mounted) {
+                    if r.on_hover_text("Conectado, sin abrir").clicked() {
+                        actions.push(Action::Mount(volume.clone()));
+                    }
+                } else if r.clicked() {
                     actions.push(Action::Go(place.path.clone()));
                 } else if r.clicked_by(PointerButton::Middle) {
                     actions.push(Action::NewTab(place.path.clone()));

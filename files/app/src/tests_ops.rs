@@ -775,3 +775,87 @@ fn extraer_deja_elegido_lo_extraido() {
     s.settle();
     assert!(s.notice().contains("dañado"), "{}", s.notice());
 }
+
+#[test]
+fn expulsar_espera_a_las_copias_y_sale_del_disco() {
+    let mut s = Screen::with_files("expulsar");
+    let disk = s.root.join("a");
+    fs::write(s.root.join("grande.bin"), vec![7u8; 100 << 20]).unwrap();
+    s.app.apply(Action::NewTab(disk.join("b")), 0.0);
+    s.app.apply(Action::Tab(0), 0.0);
+    s.app.apply(Action::Enter(disk.clone()), 0.0);
+    s.app.paste(disk.join("b"), vec![s.root.join("grande.bin")], false);
+    s.app.jobs.list[0].toggle_pause();
+    s.app.ejecting.push(Ejecting { volumes: vec![Volume::fake("MI USB", Some(disk.clone()))], result: None });
+    for _ in 0..5 {
+        s.frame(vec![]);
+    }
+    assert_eq!(s.notice(), "«MI USB» se expulsará al terminar lo que está en marcha.");
+    assert!(s.app.ejecting[0].result.is_none() && s.app.tab().side.is_some());
+    s.app.jobs.list[0].toggle_pause();
+    s.settle();
+    // La copia ha llegado entera, y ya no se mira nada de ese disco.
+    assert_eq!(fs::metadata(disk.join("b/grande.bin")).unwrap().len(), 100 << 20);
+    assert!(s.app.tabs.iter_mut().flat_map(Tab::panes).all(|p| !p.dir.starts_with(&disk)));
+    assert_eq!((s.app.current, s.app.ejecting.len()), (0, 0));
+    // Para UDisks2 no existe: se dice, y no que ya se pueda quitar.
+    assert!(s.notice().starts_with("No se ha podido expulsar «MI USB»: "), "{}", s.notice());
+}
+
+fn show_disks(s: &mut Screen) {
+    let usb = Volume::fake("Fotos de la boda de Ana", Some("/run/media/ana/x".into()));
+    let place = |volume: Volume, first| Location {
+        name: volume.name.clone(),
+        icon: look::DISK,
+        path: volume.mount.clone().unwrap_or_default(),
+        first,
+        volume: Some(volume),
+    };
+    s.app.places = vec![place(usb, false), place(Volume::fake("Disco de 29,8 GB", None), false)];
+    s.settle();
+}
+
+#[test]
+fn los_discos_se_abren_y_se_expulsan_con_un_clic() {
+    let mut s = Screen::with_files("clic-discos");
+    let start = s.app.tab().main.dir.clone();
+    show_disks(&mut s);
+    // El botón está dentro de la fila: pulsarlo no abre el disco.
+    s.click(pos2(166.0, 88.0));
+    assert_eq!(s.notice(), "«Fotos de la boda de Ana» ya no está conectado.");
+    assert_eq!(s.app.tab().main.dir, start);
+    show_disks(&mut s);
+    s.click(pos2(100.0, 134.0));
+    assert!(s.notice().starts_with("No se ha podido abrir: "), "{}", s.notice());
+    assert_eq!(s.app.tab().main.dir, start);
+    show_disks(&mut s);
+    s.click(pos2(100.0, 88.0));
+    assert_eq!(s.app.tab().main.dir, Path::new("/run/media/ana/x"));
+}
+
+/// Guarda en `SALIDA` los discos en la barra lateral y las miniaturas de `MEDIR`.
+#[test]
+#[ignore]
+fn capturas_de_discos() {
+    let (Ok(dir), Ok(out)) = (std::env::var("MEDIR"), std::env::var("SALIDA")) else { return };
+    let mut s = Screen::with_files("discos");
+    s.painter = Some(ui_kit::Painter::default());
+    s.ctx = egui::Context::default();
+    ui_kit::dark_theme(&s.ctx);
+    s.app.apply(Action::Go(dir.clone().into()), 0.0);
+    s.settle();
+    show_disks(&mut s);
+    s.app.notice = Some("Ya puedes quitar «Fotos de la boda de Ana».".into());
+    let start = Instant::now();
+    while s.app.busy && start.elapsed() < Duration::from_secs(30) {
+        s.frame(vec![]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    s.save(&format!("{out}/discos.png"));
+    for name in ["pagina.pdf", "video.mp4"] {
+        s.app.pick(&Item { path: Path::new(&dir).join(name), kind: Kind::of(name), side: false });
+        s.key(NONE, Key::Space);
+        s.save(&format!("{out}/previa-{name}.png"));
+        s.key(NONE, Key::Escape);
+    }
+}

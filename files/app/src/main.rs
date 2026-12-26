@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod confine;
 mod extract;
 mod folder;
 mod icons;
@@ -15,6 +16,7 @@ mod preview;
 mod search;
 mod settings;
 mod thumbs;
+mod usb;
 mod view;
 mod watch;
 mod window;

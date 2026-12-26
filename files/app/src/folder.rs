@@ -69,7 +69,7 @@ impl Kind {
     }
 
     pub fn is_media(self) -> bool {
-        matches!(self, Self::Photo | Self::Video)
+        matches!(self, Self::Photo | Self::Video | Self::Pdf)
     }
 }
 
