@@ -993,3 +993,97 @@ fn una_red_caida_no_para_la_ventana() {
     assert!(run(&mut s, 5.0, &|app| !app.places.iter().any(|l| l.icon == look::NETWORK)).0, "ya no sale");
     signal("-CONT");
 }
+
+#[test]
+fn mostrar_en_la_carpeta() {
+    let root = crate::test_dir("ventana-mostrar");
+    fs::create_dir_all(root.join("a/b")).unwrap();
+    for name in ["1.txt", "2.txt", "a/3.txt"] {
+        fs::write(root.join(name), "x").unwrap();
+    }
+    let open = |paths: &[&str], how| {
+        let mut s = Screen::at(root.clone(), root.clone());
+        let paths = paths.iter().map(|p| root.join(p)).collect();
+        s.app = Files::new(paths, how, Config::default(), root.join(".cache"), root.join(".papelera"));
+        s.settle();
+        s
+    };
+    let seen = |s: &mut Screen| {
+        let mut out = vec![];
+        for i in (0..s.app.tabs.len()).rev() {
+            s.app.select(i);
+            s.settle();
+            let tab = s.app.tab();
+            let mut names: Vec<_> = tab.active().selection().map(|e| e.name.clone()).collect();
+            names.sort();
+            out.push((tab.main.dir.strip_prefix(&root).unwrap().to_string_lossy().into_owned(), names.join(" ")));
+        }
+        out.reverse();
+        out
+    };
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+    // Varias cosas: una pestaña por carpeta, con todo lo suyo elegido.
+    let mut s = open(&["1.txt", "a/3.txt", "2.txt", "a"], Some(crate::SELECT));
+    assert_eq!(s.app.current, 0);
+    assert_eq!(seen(&mut s), vec![pair("", "1.txt 2.txt a"), pair("a", "3.txt")]);
+    std::mem::forget(s);
+    // Una carpeta se elige en la suya, o se abre.
+    let mut s = open(&["a"], Some(crate::SELECT));
+    assert_eq!(s.app.current, 0);
+    assert_eq!(seen(&mut s), vec![pair("", "a")]);
+    std::mem::forget(s);
+    let mut s = open(&["a", "a/b"], None);
+    assert_eq!(s.app.current, 0);
+    assert_eq!(seen(&mut s), vec![pair("a", ""), pair("a/b", "")]);
+    std::mem::forget(s);
+    let s = open(&["1.txt"], Some(crate::PROPERTIES));
+    assert!(s.app.dialog.is_some());
+}
+
+/// Cambia de verdad el gestor predeterminado: solo con una carpeta personal y
+/// un systemd de prueba, y `ESCRITORIO` con dónde dejar la captura.
+#[test]
+#[ignore]
+fn ajustes_de_sistema() {
+    let Ok(out) = std::env::var("ESCRITORIO") else { return };
+    assert!(crate::places::home().starts_with("/tmp"));
+    let mut s = Screen::new("sistema");
+    let ours = || crate::desktop::opens_folders().0;
+    for (i, on) in [true, false].into_iter().enumerate() {
+        s.app.settings = Some(Settings::new(Config::default()));
+        s.settle();
+        let click = |s: &mut Screen, text: &str| {
+            // Se busca dónde está escrito.
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, s.size));
+            let input = egui::RawInput { screen_rect, time: Some(s.time), focused: true, ..Default::default() };
+            let mut out = s.ctx.run_ui(input, |ui| s.app.ui(0, ui));
+            if let Some(p) = &mut s.painter {
+                let prims = s.ctx.tessellate(vec![], 1.0);
+                p.paint(&mut ui_kit::Canvas { width: 1, height: 1, pixels: &mut [Color32::BLACK] }, &prims, std::mem::take(&mut out.textures_delta), 1.0);
+            }
+            out.textures_delta.clear();
+            let at = out.shapes.iter().rev().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with(text) => Some(t.visual_bounding_rect().center()),
+                _ => None,
+            });
+            s.click(at.unwrap_or_else(|| panic!("no se ve «{text}»")));
+            s.settle();
+        };
+        click(&mut s, "Sistema");
+        click(&mut s, "Abrir aquí las carpetas");
+        assert_eq!(ours(), !on, "hasta guardar no cambia nada");
+        s.painter = Some(ui_kit::Painter::default());
+        s.ctx = egui::Context::default();
+        ui_kit::dark_theme(&s.ctx);
+        s.settle();
+        let t = Instant::now();
+        click(&mut s, "Guardar");
+        println!("ajustes: guardar {on} en {:.0?}", t.elapsed());
+        assert_eq!(ours(), on);
+        let bytes: Vec<u8> = s.pixels.iter().flat_map(|p| p.to_array()).collect();
+        image::save_buffer(format!("{out}/ajustes-{i}.png"), &bytes, s.size.x as u32, s.size.y as u32, image::ColorType::Rgba8).unwrap();
+        s.painter = None;
+        s.app.settings = None;
+        s.settle();
+    }
+}

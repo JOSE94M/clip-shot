@@ -37,7 +37,7 @@ impl Screen {
     }
 
     fn at(root: PathBuf, start: PathBuf) -> Self {
-        let app = Files::new(start, Config::default(), root.join(".cache"), root.join(".papelera"));
+        let app = Files::new(vec![start], None, Config::default(), root.join(".cache"), root.join(".papelera"));
         let ctx = egui::Context::default();
         ui_kit::dark_theme(&ctx);
         let mut s = Self { ctx, app, time: 0.0, root, painter: None, pixels: vec![], size: WINDOW, kept: vec![] };
@@ -352,7 +352,7 @@ fn abrir_un_archivo_lo_deja_elegido_en_su_carpeta() {
     let mut s = Screen::new("archivo");
     let root = s.root.join("a");
     fs::write(root.join("uno.txt"), "x").unwrap();
-    s.app = Files::new(root.join("uno.txt"), Config::default(), root.join(".cache"), root.join(".papelera"));
+    s.app = Files::new(vec![root.join("uno.txt")], None, Config::default(), root.join(".cache"), root.join(".papelera"));
     s.settle();
     s.expect("a", "-");
     assert_eq!(s.picked(), "uno.txt");
@@ -401,7 +401,7 @@ fn medir() {
     ui_kit::Theme::preset(4).activate().unwrap();
     let start = Instant::now();
     let cache = places::xdg("XDG_CACHE_HOME", ".cache").join("thumbnails");
-    let mut app = Files::new(dir.into(), Config::default(), cache, "/no-hay-papelera".into());
+    let mut app = Files::new(vec![dir.into()], None, Config::default(), cache, "/no-hay-papelera".into());
     if let Some(side) = side {
         app.apply(Action::Enter(side.into()), 0.0);
     }
@@ -470,7 +470,7 @@ fn capturas() {
     ui_kit::Theme::preset(4).activate().unwrap();
     let mut s = Screen::new("capturas");
     let cache = places::xdg("XDG_CACHE_HOME", ".cache").join("thumbnails");
-    s.app = Files::new(dir.clone().into(), Config::default(), cache, s.root.join(".papelera"));
+    s.app = Files::new(vec![dir.clone().into()], None, Config::default(), cache, s.root.join(".papelera"));
     s.ctx = egui::Context::default();
     ui_kit::dark_theme(&s.ctx);
     s.painter = Some(ui_kit::Painter::default());

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod confine;
+mod desktop;
 mod extract;
 mod folder;
 mod icons;
@@ -34,12 +35,19 @@ use ui_kit::{Placement, egui::Context};
 
 const HELP: &str = "files-rs: gestor de archivos
 
-Uso: files-rs [carpeta o archivo]
+Uso: files-rs [carpeta o archivo]…
 
-  (sin nada)     abre tu carpeta personal
-  <carpeta>      la abre
-  <archivo>      abre su carpeta y lo deja elegido
-  version        muestra la versión";
+  (sin nada)            abre tu carpeta personal
+  <carpeta>             la abre
+  <archivo>             abre su carpeta y lo deja elegido
+  --select <ruta>…      abre la carpeta de cada cosa y la deja elegida
+  --properties <ruta>…  además, enseña sus propiedades
+  default on|off        abre aquí las carpetas de otros programas, o deja de hacerlo
+  service               atiende «Mostrar en la carpeta» (lo arranca «default on»)
+  version               muestra la versión";
+
+pub const SELECT: &str = "--select";
+pub const PROPERTIES: &str = "--properties";
 
 /// Despierta la ventana desde otro hilo cuando hay algo nuevo que enseñar.
 #[derive(Clone, Default)]
@@ -78,29 +86,44 @@ fn allow_many_files() {
 
 fn main() -> Result<()> {
     ui_kit::save_memory();
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let words: Vec<_> = args.iter().map(|a| a.to_str().unwrap_or_default()).collect();
+    let mut how = None;
+    match words[..] {
+        ["version" | "--version" | "-V"] => {
+            println!("files-rs {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        ["help" | "--help" | "-h"] => {
+            println!("{HELP}");
+            return Ok(());
+        }
+        ["service"] => return desktop::serve(),
+        ["default", on @ ("on" | "off")] => return desktop::set_default(on == "on"),
+        [SELECT | PROPERTIES] => bail!("falta decir qué\n\n{HELP}"),
+        [SELECT, ..] => how = Some(SELECT),
+        [PROPERTIES, ..] => how = Some(PROPERTIES),
+        _ => {}
+    }
+    if how.is_some() {
+        args.remove(0);
+    }
+    let mut paths = Vec::new();
+    for arg in &args {
+        let path = arg.to_str().and_then(places::from_uri).unwrap_or_else(|| PathBuf::from(arg));
+        // Lo que se va a elegir puede ser un enlace: no se sigue.
+        let real = net::ask(&path, move |p| match (how, p.parent(), p.file_name()) {
+            (Some(_), Some(dir), Some(name)) => dir.canonicalize().ok().map(|dir| dir.join(name)),
+            _ => p.canonicalize().ok(),
+        });
+        paths.push(real.flatten().map_or_else(|| std::path::absolute(&path), Ok).context("ruta no válida")?);
+    }
+    if paths.is_empty() {
+        paths.push(places::home());
+    }
     allow_many_files();
     // El de la maqueta elegida («Noche»).
     ui_kit::load_theme_or(settings::APP, ui_kit::Theme::preset(4));
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let start = match args.as_slice() {
-        [] => places::home(),
-        [one] => match one.to_str() {
-            Some("version" | "--version" | "-V") => {
-                println!("files-rs {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            Some("help" | "--help" | "-h") => {
-                println!("{HELP}");
-                return Ok(());
-            }
-            text => {
-                let path = text.and_then(places::from_uri).unwrap_or_else(|| PathBuf::from(one));
-                let real = net::ask(&path, |p| p.canonicalize().ok()).flatten();
-                real.map_or_else(|| std::path::absolute(&path), Ok).context("ruta no válida")?
-            }
-        },
-        _ => bail!("solo se puede abrir un sitio cada vez\n\n{HELP}"),
-    };
     let config = settings::Config::load().unwrap_or_else(|e| {
         eprintln!("Ajustes de fábrica: {e:#}");
         Default::default()
@@ -108,7 +131,7 @@ fn main() -> Result<()> {
     let cache = places::xdg("XDG_CACHE_HOME", ".cache").join("thumbnails");
     let (width, height) = window::SIZE;
     let placement = Placement::Toplevel { title: "Archivos".into(), app_id: settings::APP.into(), width, height };
-    let mut files = window::Files::new(start, config, cache, places::trash());
+    let mut files = window::Files::new(paths, how, config, cache, places::trash());
     let result = ui_kit::run(&mut files, placement, None);
     // Si el escritorio cierra de golpe, que no queden copias a medias.
     files.stop();

@@ -38,6 +38,11 @@ pub fn open(path: &Path) -> Result<()> {
 /// Cuántas son recomendadas y todas ellas, con esas delante.
 pub type Choices = (usize, Vec<Program>);
 
+/// El archivo y el nombre de la aplicación predeterminada de un tipo.
+pub fn default_for(kind: &str) -> Option<(String, String)> {
+    System::load().default_for(kind).map(|p| (p.id, p.name))
+}
+
 /// Aplicaciones para «Abrir con…»: todas las que aceptan archivos.
 pub fn programs(path: &Path) -> Result<Choices> {
     let system = System::load();

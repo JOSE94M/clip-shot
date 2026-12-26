@@ -783,6 +783,7 @@ dependencies = [
  "serde",
  "toml",
  "ui-kit",
+ "zbus",
 ]
 
 [[package]]

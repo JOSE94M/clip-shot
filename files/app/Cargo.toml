@@ -14,6 +14,7 @@ rustix.workspace = true
 serde.workspace = true
 toml.workspace = true
 ui-kit.workspace = true
+zbus.workspace = true
 # Decodifica los JPEG ya reducidos: una foto de 12 Mpx cuesta la cuarta parte.
 jpeg-decoder = { version = "0.3", default-features = false }
 # Que al descomprimir nada pueda escribir fuera de su carpeta.

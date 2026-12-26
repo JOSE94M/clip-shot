@@ -262,7 +262,9 @@ pub struct Files {
 }
 
 impl Files {
-    pub fn new(start: PathBuf, config: Config, cache: PathBuf, trash: PathBuf) -> Self {
+    /// Abre una pestaña por carpeta. Con `how` se eligen todas las rutas en la
+    /// suya, también las que son carpetas, y con `PROPERTIES` se enseña cómo son.
+    pub fn new(paths: Vec<PathBuf>, how: Option<&str>, config: Config, cache: PathBuf, trash: PathBuf) -> Self {
         let waker = Waker::default();
         let (watcher, changes) = Watcher::start(waker.clone());
         let mut files = Self {
@@ -304,13 +306,27 @@ impl Files {
         files.watch_trash();
         files.look_for_shares();
         files.disk_watch = files.watcher.add(Path::new("/dev/disk/by-uuid"));
-        // Un archivo abre su carpeta y queda elegido.
-        match start.parent().filter(|_| net::ask(&start, Path::is_file).unwrap_or(false)) {
-            Some(dir) => {
-                files.add_tab(dir.to_path_buf());
-                files.tab().main.pick(start);
+        for path in &paths {
+            // Un archivo abre su carpeta y queda elegido.
+            let pick = how.is_some() || net::ask(path, Path::is_file).unwrap_or(false);
+            let (dir, pick) = match path.parent().filter(|_| pick) {
+                Some(dir) => (dir, true),
+                None => (path.as_path(), false),
+            };
+            match files.tabs.iter().position(|t| t.main.dir == dir) {
+                Some(i) => files.current = i,
+                None => files.add_tab(dir.to_path_buf()),
             }
-            None => files.add_tab(start),
+            let main = &mut files.tab().main;
+            if pick && !main.chosen.is_empty() {
+                main.chosen.insert(path.clone());
+            } else if pick {
+                main.pick(path.clone());
+            }
+        }
+        files.select(0);
+        if how == Some(crate::PROPERTIES) {
+            files.dialog = Some(Dialog::properties(paths, &files.waker));
         }
         files
     }
