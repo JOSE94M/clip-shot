@@ -1,7 +1,7 @@
 //! Ventanas Wayland y bucle de eventos.
 
 use crate::{
-    clipboard::{Clipboard, Desk},
+    clipboard::{Clipboard, Desk, Drag},
     keyboard::Keyboard,
     shortcut::{Shortcut, ShortcutEditor},
     raster::{Canvas, Painter},
@@ -24,6 +24,7 @@ use wayland_client::{
     protocol::{
         wl_buffer::{self, WlBuffer},
         wl_callback::{self, WlCallback},
+        wl_data_source::WlDataSource,
         wl_compositor::WlCompositor,
         wl_keyboard::{self, WlKeyboard},
         wl_output::{self, WlOutput},
@@ -151,6 +152,7 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
     let shapes = globals.bind::<WpCursorShapeManagerV1, _, _>(&qh, 1..=1, ()).ok();
     let mut st = State {
         app_events: Vec::new(),
+        compositor: globals.bind(&qh, 4..=6, ())?,
         shm: globals.bind(&qh, 1..=1, ())?,
         native_rgba: false,
         outputs,
@@ -176,12 +178,13 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
         close_asked: false,
         desk: None,
         serial: 0,
+        press: None,
+        dragging: None,
         start: Instant::now(),
     };
     // Formatos de shm, nombres de monitores y capacidades del asiento.
     queue.roundtrip(&mut st)?;
 
-    let compositor: WlCompositor = globals.bind(&qh, 4..=6, ())?;
     let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
     let fractional: Option<WpFractionalScaleManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
     let layer_shell: Option<ZwlrLayerShellV1> = globals.bind(&qh, 1..=4, ()).ok();
@@ -203,7 +206,7 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
     }
     for target in targets {
         let win = st.windows.len();
-        let surface = compositor.create_surface(&qh, win);
+        let surface = st.compositor.create_surface(&qh, win);
         let viewport = viewporter.as_ref().map(|v| v.get_viewport(&surface, &qh, ()));
         if let (Some(f), Some(_)) = (&fractional, &viewport) {
             f.get_fractional_scale(&surface, &qh, win);
@@ -301,14 +304,7 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
             }
             st.windows.iter_mut().for_each(|w| w.dirty = true);
         }
-        if let (Some(desk), Some(clipboard)) = (&mut st.desk, app.clipboard()) {
-            let (text, fresh) = desk.serve(clipboard, st.serial, &qh);
-            let win = st.keyboard_win;
-            st.app_events.extend(text.map(|event| (win, event)));
-            if fresh {
-                st.windows.iter_mut().for_each(|w| w.repaint_at = Some(now));
-            }
-        }
+        st.serve(app, &qh)?;
         for win in 0..st.windows.len() {
             st.windows[win].events.extend(
                 st.app_events.extract_if(.., |(w, _)| *w == win).map(|(_, e)| e),
@@ -354,6 +350,8 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
         if app.finished() {
             break;
         }
+        // Lo que haya pedido al dibujar no puede esperar al siguiente fotograma.
+        st.serve(app, &qh)?;
 
         queue.flush()?;
         if queue.dispatch_pending(&mut st)? > 0 {
@@ -531,6 +529,7 @@ struct Repeat {
 pub(crate) struct State {
     /// Eventos pendientes de repartir: (ventana, evento).
     app_events: Vec<(usize, Event)>,
+    compositor: WlCompositor,
     shm: WlShm,
     native_rgba: bool,
     outputs: Vec<(WlOutput, OutputInfo)>,
@@ -558,6 +557,10 @@ pub(crate) struct State {
     pub desk: Option<Desk>,
     /// La última pulsación: copiar exige decir cuál lo pidió.
     serial: u32,
+    /// La que mantiene pulsado el botón izquierdo.
+    press: Option<u32>,
+    /// Lo que se arrastra desde aquí y lo que acompaña al ratón.
+    dragging: Option<(WlDataSource, WlSurface, Buffer)>,
     start: Instant,
 }
 
@@ -615,6 +618,70 @@ impl State {
         }
         if let Some(text) = pressed.text {
             self.push(win, Event::Text(text));
+        }
+    }
+
+    /// Copiar, pegar y arrastrar, entre la aplicación y el escritorio.
+    fn serve(&mut self, app: &mut dyn App, qh: &QueueHandle<Self>) -> Result<()> {
+        let (Some(desk), Some(clipboard)) = (&mut self.desk, app.clipboard()) else { return Ok(()) };
+        let (text, fresh) = desk.serve(clipboard, self.serial, qh);
+        let drag = clipboard.take_drag();
+        let win = self.keyboard_win;
+        self.app_events.extend(text.map(|event| (win, event)));
+        if fresh {
+            let now = Instant::now();
+            self.windows.iter_mut().for_each(|w| w.repaint_at = Some(now));
+        }
+        drag.map_or(Ok(()), |drag| self.start_drag(drag, qh))
+    }
+
+    fn start_drag(&mut self, drag: Drag, qh: &QueueHandle<Self>) -> Result<()> {
+        let win = self.pointer_win;
+        // Si ya se ha soltado el botón, no hay nada que arrastrar.
+        let (Some(desk), Some(press)) = (&self.desk, self.press.take()) else { return Ok(()) };
+        let scale = self.windows[win].scale.ceil().max(1.0);
+        let size = ((drag.size.x * scale) as usize, (drag.size.y * scale) as usize);
+        let mut buffer = Buffer::new(&self.shm, qh, size, self.native_rgba, (win, 0))?;
+        let ctx = egui::Context::default();
+        crate::dark_theme(&ctx);
+        let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, drag.size)), ..Default::default() };
+        if let Some(v) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            v.native_pixels_per_point = Some(scale);
+        }
+        let out = ctx.run_ui(input, |ui| (drag.paint)(ui));
+        let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+        let mut canvas = Canvas { width: size.0, height: size.1, pixels: buffer.pixels() };
+        Painter::default().paint(&mut canvas, &prims, out.textures_delta, scale);
+        if !self.native_rgba {
+            swap_red_blue(canvas.pixels);
+        }
+
+        // No es ninguna de las ventanas: lo que se avise de ella no cuenta.
+        let icon = self.compositor.create_surface(qh, usize::MAX);
+        let source = desk.drag(&drag, &self.windows[win].surface, &icon, press, qh);
+        icon.set_buffer_scale(scale as i32);
+        icon.attach(Some(&buffer.proxy), 0, 0);
+        icon.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
+        icon.commit();
+        self.stop_dragging();
+        self.dragging = Some((source, icon, buffer));
+        // El compositor se queda con el ratón: nadie más dirá que se ha soltado.
+        let (pos, modifiers) = (self.pointer_pos, self.modifiers());
+        self.push(win, Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers });
+        self.push(win, Event::PointerGone);
+        Ok(())
+    }
+
+    pub fn end_drag(&mut self, source: &WlDataSource) {
+        if self.dragging.as_ref().is_some_and(|(s, ..)| s == source) {
+            self.stop_dragging();
+        }
+    }
+
+    fn stop_dragging(&mut self) {
+        if let Some((source, icon, _)) = self.dragging.take() {
+            source.destroy();
+            icon.destroy();
         }
     }
 
@@ -686,10 +753,7 @@ impl State {
         if !self.native_rgba {
             for y in painted[1]..painted[3] {
                 let row = y as usize * size.0;
-                for p in &mut canvas.pixels[row + painted[0] as usize..row + painted[2] as usize] {
-                    let [r, g, b, a] = p.to_array();
-                    *p = Color32::from_rgba_premultiplied(b, g, r, a);
-                }
+                swap_red_blue(&mut canvas.pixels[row + painted[0] as usize..row + painted[2] as usize]);
             }
         }
         buffer.painted = painted;
@@ -749,6 +813,13 @@ impl State {
 
     fn window_of(&self, surface: &WlSurface) -> usize {
         self.windows.iter().position(|w| &w.surface == surface).unwrap_or(0)
+    }
+}
+
+fn swap_red_blue(pixels: &mut [Color32]) {
+    for p in pixels {
+        let [r, g, b, a] = p.to_array();
+        *p = Color32::from_rgba_premultiplied(b, g, r, a);
     }
 }
 
@@ -933,6 +1004,11 @@ impl Dispatch<WlKeyboard, ()> for State {
             wl_keyboard::Event::Leave { .. } => {
                 st.repeat = None;
                 st.keyboard_focus = false;
+                // Sin el teclado no se sabe cuándo se sueltan.
+                if let Some(kb) = &mut st.keyboard {
+                    kb.update_modifiers(0, 0, 0, 0);
+                    st.push(st.keyboard_win, Event::ModifiersChanged(Default::default()));
+                }
             }
             wl_keyboard::Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
                 if let Some(kb) = &mut st.keyboard {
@@ -1002,10 +1078,14 @@ impl Dispatch<WlPointer, ()> for State {
                     0x114 | 0x115 => egui::PointerButton::Extra2,
                     _ => return,
                 };
+                let pressed = state == wl_pointer::ButtonState::Pressed;
+                if button == egui::PointerButton::Primary {
+                    st.press = pressed.then_some(serial);
+                }
                 let event = Event::PointerButton {
                     pos: st.pointer_pos,
                     button,
-                    pressed: state == wl_pointer::ButtonState::Pressed,
+                    pressed,
                     modifiers: st.modifiers(),
                 };
                 st.push(st.pointer_win, event);

@@ -409,6 +409,23 @@ fn capturas_de_operaciones() {
     s.key(SHIFT, Key::PageDown);
     s.app.apply(Action::Clip { cut: false }, 0.0);
     save(&mut s, "varios");
+    let row = |n: f32| FIRST + vec2(0.0, view::ROW * n);
+    let drag = s.pull(row(2.0));
+    s.app.clipboard.carry(Some(s.over(&drag, row(0.0) + vec2(60.0, 4.0))));
+    s.frame(vec![]);
+    s.frame(vec![]);
+    save(&mut s, "soltar");
+    s.app.clipboard.carry(None);
+    let (w, h) = (drag.size.x as usize, drag.size.y as usize);
+    let ctx = egui::Context::default();
+    ui_kit::dark_theme(&ctx);
+    let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, drag.size)), ..Default::default() };
+    let drawn = ctx.run_ui(input, |ui| (drag.paint)(ui));
+    let prims = ctx.tessellate(drawn.shapes, drawn.pixels_per_point);
+    let mut pixels = vec![Color32::TRANSPARENT; w * h];
+    ui_kit::Painter::default().paint(&mut ui_kit::Canvas { width: w, height: h, pixels: &mut pixels }, &prims, drawn.textures_delta, 1.0);
+    let bytes: Vec<u8> = pixels.iter().flat_map(|p| p.to_array()).collect();
+    image::save_buffer(format!("{out}/chip.png"), &bytes, w as u32, h as u32, image::ColorType::Rgba8).unwrap();
     s.key(SHIFT, Key::Delete);
     save(&mut s, "borrar");
     s.key(NONE, Key::Escape);
@@ -506,4 +523,177 @@ fn el_progreso_avanza_y_la_pausa_lo_detiene() {
     s.settle();
     assert!(paused && seen.is_sorted(), "{seen:?}");
     assert_eq!(fs::metadata(s.root.join("a/grande.bin")).unwrap().len(), 200 << 20);
+}
+
+/// Lo que hace el escritorio mientras se arrastra algo.
+impl Screen {
+    /// Tira de lo que hay en `from` hasta que se empieza a arrastrar.
+    fn pull(&mut self, from: Pos2) -> ui_kit::Drag {
+        let button = |pressed| Event::PointerButton { pos: from, button: PointerButton::Primary, pressed, modifiers: NONE };
+        self.time += 1.0;
+        self.frame(vec![Event::PointerMoved(from), button(true)]);
+        self.frame(vec![Event::PointerMoved(from + vec2(5.0, 0.0))]);
+        assert!(self.app.clipboard.told().0.is_none(), "un temblor no arrastra");
+        self.frame(vec![Event::PointerMoved(from + vec2(30.0, 4.0))]);
+        let drag = self.app.clipboard.told().0.expect("no se arrastra nada");
+        self.frame(vec![button(false), Event::PointerGone]);
+        self.settle();
+        drag
+    }
+
+    fn over(&self, drag: &ui_kit::Drag, pos: Pos2) -> ui_kit::Over {
+        let data = drag.formats.iter().find(|(mime, _)| mime == jobs::LISTS[1]).cloned().map(Arc::new);
+        ui_kit::Over { pos, can_copy: true, can_move: drag.can_move, data, dropped: None }
+    }
+
+    /// Lo lleva a `to` y lo suelta. Devuelve lo que decía el pie al pasar.
+    fn drop_at(&mut self, drag: &ui_kit::Drag, to: Pos2, keys: Modifiers) -> String {
+        self.frame(vec![Event::ModifiersChanged(keys)]);
+        let mut over = self.over(drag, to);
+        self.app.clipboard.carry(Some(over.clone()));
+        self.frame(vec![]);
+        let said = self.app.landing.clone().unwrap_or_default();
+        if let (_, Some(answer), _) = self.app.clipboard.told() {
+            over.dropped = Some(answer.act);
+            self.app.clipboard.carry(Some(over));
+            self.frame(vec![]);
+            assert_eq!(self.app.clipboard.told().2, Some(true));
+        } else {
+            self.app.clipboard.carry(None);
+        }
+        self.frame(vec![Event::ModifiersChanged(NONE)]);
+        self.settle();
+        assert_eq!(self.app.landing, None);
+        said
+    }
+}
+
+#[test]
+fn arrastrar_mueve_copia_y_se_deshace() {
+    let mut s = Screen::with_files("arrastrar");
+    let row = |n: f32| FIRST + vec2(0.0, view::ROW * n);
+    // A una carpeta de la lista, sin abrirla ni cambiar lo elegido.
+    let drag = s.pull(row(2.0));
+    s.expect("", "-");
+    assert_eq!(s.drop_at(&drag, row(0.0), NONE), "Suelta para mover 1 elemento a «a»");
+    assert_eq!(s.tree(), "1.txt=1 3.txt=3 4.txt=4 a/2.txt=2");
+    s.key(CTRL, Key::Z);
+    assert_eq!(s.tree(), ALL);
+
+    // Con Ctrl se copia, y la de al lado sigue abierta al tirar de otra cosa.
+    s.click(row(0.0));
+    s.expect("", "a");
+    let drag = s.pull(row(1.0));
+    s.expect("", "a");
+    let empty = FIRST_SIDE + vec2(0.0, 400.0);
+    assert_eq!(s.drop_at(&drag, empty, CTRL), "Suelta para copiar 1 elemento en «a»");
+    assert_eq!(s.tree(), "1.txt=1 2.txt=2 3.txt=3 4.txt=4 a/1.txt=1");
+    // De la de al lado a la principal: ya hay uno igual y pregunta.
+    let drag = s.pull(FIRST_SIDE + vec2(0.0, view::ROW));
+    s.drop_at(&drag, row(8.0), NONE);
+    assert!(s.app.jobs.list.iter().any(|j| j.conflict.is_some()));
+    s.app.jobs.list[0].resolve(Decision::Skip, false);
+    s.settle();
+    assert_eq!(s.tree(), "1.txt=1 2.txt=2 3.txt=3 4.txt=4 a/1.txt=1");
+    s.key(NONE, Key::Escape);
+
+    // Varios elegidos van juntos; sobre un archivo cuenta la carpeta en la que está.
+    s.click(row(2.0));
+    s.click_with(SHIFT, row(4.0));
+    let drag = s.pull(row(3.0));
+    assert_eq!(s.chosen().len(), 3);
+    assert_eq!(s.drop_at(&drag, row(1.0), NONE), "Aquí no se puede soltar.");
+    assert_eq!(s.drop_at(&drag, row(1.0), CTRL), format!("Suelta para copiar 3 elementos en «{}»", s.root.file_name().unwrap().display()));
+    assert_eq!(fs::read_dir(&s.root).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("(2)")).count(), 3);
+}
+
+#[test]
+fn arrastrar_no_hace_disparates() {
+    let mut s = Screen::with_files("arrastrar-mal");
+    let row = |n: f32| FIRST + vec2(0.0, view::ROW * n);
+    // Una carpeta, ni sobre sí misma ni dentro de ella.
+    let drag = s.pull(row(0.0));
+    s.expect("", "-");
+    s.click(row(0.0));
+    for to in [row(0.0), FIRST_SIDE, FIRST_SIDE + vec2(0.0, 300.0)] {
+        assert_eq!(s.drop_at(&drag, to, CTRL), "Aquí no se puede soltar.");
+    }
+    // Lo que no son archivos, y con una pregunta a la vista.
+    let web = ui_kit::Drag { formats: vec![(jobs::LISTS[1].into(), "https://a.b/c\r\n".into())], ..s.pull(row(1.0)) };
+    assert_eq!(s.drop_at(&web, row(0.0), NONE), "Solo se pueden soltar archivos.");
+    s.key(NONE, Key::Escape);
+    let drag = s.pull(row(1.0));
+    s.app.apply(Action::NewFolder, 0.0);
+    s.settle();
+    assert_eq!(s.drop_at(&drag, row(0.0), NONE), "Aquí no se puede soltar.");
+    s.key(NONE, Key::Escape);
+    assert_eq!(s.tree(), ALL);
+
+    // Lo que se empieza a arrastrar con Ctrl no se mueve, vaya donde vaya.
+    s.frame(vec![Event::ModifiersChanged(CTRL)]);
+    assert!(!s.pull(row(1.0)).can_move);
+    s.frame(vec![Event::ModifiersChanged(NONE)]);
+    assert!(s.pull(row(1.0)).can_move);
+    // Lo que solo se deja copiar no se mueve, ni se repite donde ya está.
+    let only = ui_kit::Drag { can_move: false, ..s.pull(row(1.0)) };
+    assert_eq!(s.drop_at(&only, row(8.0), NONE), "Aquí no se puede soltar.");
+    assert_eq!(s.drop_at(&only, row(0.0), SHIFT), "Suelta para copiar 1 elemento en «a»");
+    assert_eq!(s.tree(), format!("{ALL} a/1.txt=1"));
+}
+
+#[test]
+fn arrastrar_a_la_papelera_y_a_la_ruta() {
+    let mut s = Screen::with_files("arrastrar-tirar");
+    let row = |n: f32| FIRST + vec2(0.0, view::ROW * n);
+    let files = s.root.join(".papelera/files");
+    // La papelera, como si fuera el primer sitio de la barra lateral.
+    s.app.places[0].path = files.clone();
+    let drag = s.pull(row(1.0));
+    let place = pos2(80.0, BAR + 10.0 + 22.0);
+    assert_eq!(s.drop_at(&drag, place, NONE), "Suelta para tirar 1 elemento a la papelera");
+    assert_eq!((s.tree().contains("1.txt"), s.trashed()), (false, (1, 1)));
+    // De la papelera solo se saca una copia: la ficha sigue sirviendo.
+    s.app.apply(Action::Go(files), 0.0);
+    s.settle();
+    let drag = s.pull(row(0.0));
+    assert!(!drag.can_move);
+    s.app.places[0].path = s.root.join("a");
+    s.drop_at(&drag, place, NONE);
+    assert_eq!((s.tree(), s.trashed()), ("2.txt=2 3.txt=3 4.txt=4 a/1.txt=1".into(), (1, 1)));
+
+    // A una carpeta de más arriba, por la ruta de la cabecera.
+    s.visit("a");
+    let name = s.root.file_name().unwrap().to_string_lossy().into_owned();
+    let drag = s.pull(row(1.0));
+    let y = BAR + HEAD / 2.0;
+    let found = (240..700).step_by(6).map(|x| pos2(x as f32, y)).find(|at| {
+        s.app.clipboard.carry(Some(s.over(&drag, *at)));
+        s.frame(vec![]);
+        s.app.landing.as_ref().is_some_and(|l| l.ends_with(&format!("a «{name}»")))
+    });
+    s.app.clipboard.carry(None);
+    s.drop_at(&drag, found.expect("la ruta no acepta nada"), NONE);
+    assert_eq!(s.tree(), "1.txt=1 2.txt=2 3.txt=3 4.txt=4");
+}
+
+#[test]
+fn arrastrando_al_borde_la_lista_avanza_y_se_para() {
+    let mut s = Screen::with_files("arrastrar-borde");
+    for i in 0..80 {
+        fs::create_dir(s.root.join(format!("d{i:02}"))).unwrap();
+    }
+    s.key(CTRL, Key::R);
+    let drag = ui_kit::Drag { formats: jobs::to_drag(&[s.root.join("1.txt")]), ..s.pull(FIRST) };
+    let bottom = pos2(300.0, WINDOW.y - BAR - 6.0);
+    let top = pos2(300.0, BAR + HEAD + view::TITLES + 6.0);
+    // Abajo del todo están los archivos; arriba, la primera carpeta.
+    for (at, said) in [(bottom, "Aquí no se puede soltar."), (top, "Suelta para mover 1 elemento a «a»")] {
+        s.app.clipboard.carry(Some(s.over(&drag, at)));
+        s.frame(vec![]);
+        assert_ne!(s.app.landing.as_deref(), Some(said));
+        (0..3000).for_each(|_| s.frame(vec![]));
+        // Llegada al final, deja de pedir fotogramas.
+        assert!(!s.ctx.has_requested_repaint(), "no para: {said}");
+        assert_eq!(s.app.landing.as_deref(), Some(said));
+    }
 }

@@ -395,6 +395,13 @@ pub fn to_clipboard(paths: &[PathBuf], cut: bool) -> Vec<ui_kit::Format> {
     ]
 }
 
+/// Lo mismo al arrastrarlos: aquí mover o copiar se acuerda al soltar.
+pub fn to_drag(paths: &[PathBuf]) -> Vec<ui_kit::Format> {
+    let mut formats = to_clipboard(paths, false);
+    formats.retain(|(mime, _)| mime == LISTS[1] || mime.starts_with("text/plain"));
+    formats
+}
+
 /// Los archivos copiados y si hay que quitarlos de donde estaban.
 pub fn from_clipboard((mime, bytes): &ui_kit::Format) -> (Vec<PathBuf>, bool) {
     let text = String::from_utf8_lossy(bytes);

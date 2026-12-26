@@ -17,7 +17,7 @@ mod shortcut;
 #[allow(unsafe_code)]
 mod window;
 
-pub use clipboard::{Clipboard, Format};
+pub use clipboard::{Act, Answer, Clipboard, Drag, Format, Over};
 pub use egui;
 pub use memory::save_memory;
 pub use raster::{Canvas, Painter};

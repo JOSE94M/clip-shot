@@ -1,6 +1,7 @@
 //! La ventana: pestañas, carpetas principales, vista y, al lado, un nivel más.
 
 mod dialogs;
+mod drops;
 
 use crate::{
     Waker, background,
@@ -20,6 +21,7 @@ use crate::{
 use anyhow::Result;
 use chrono::{Datelike, Local};
 use dialogs::Dialog;
+pub use drops::is_pulled;
 use files_ops::Operation;
 use std::{
     path::{Path, PathBuf},
@@ -65,6 +67,8 @@ pub enum Action {
     Click(Item, Pos2),
     Blank { side: bool, at: Pos2 },
     Menu(Item, Pos2),
+    /// Llevárselo, con lo demás elegido si es parte de ello.
+    Drag { item: Item, copy: bool },
     /// Con Ctrl o Mayús: añadir uno, o hasta ahí.
     Select { item: Item, range: bool },
     SelectAll,
@@ -184,6 +188,9 @@ pub struct Files {
     clipboard: Clipboard,
     /// Dónde pegar cuando el portapapeles conteste.
     paste_to: Option<PathBuf>,
+    /// Los archivos que se arrastran por encima y qué pasaría al soltarlos.
+    load: Option<drops::Load>,
+    landing: Option<String>,
     /// Avisa de que la papelera ha cambiado, también desde otro programa.
     trash_watch: Option<Watch>,
     choice: Option<Choice>,
@@ -220,8 +227,10 @@ impl Files {
             dialog: None,
             jobs: Jobs::new(trash),
             same_for_all: false,
-            clipboard: Clipboard::default(),
+            clipboard: Clipboard::accepting(&jobs::LISTS[1..]),
             paste_to: None,
+            load: None,
+            landing: None,
             trash_watch: None,
             choice: None,
             path: None,
@@ -348,6 +357,7 @@ impl Files {
                 }
                 self.menu = Some((Some(item), at));
             }
+            Action::Drag { item, copy } => self.drag(item, copy, palette()),
             Action::MenuHere { side, at } => {
                 self.look_at(side);
                 self.menu = Some((None, at));
@@ -542,9 +552,10 @@ impl Files {
         let here = dir.canonicalize().unwrap_or_else(|_| dir.clone());
         let is_here = |p: &PathBuf| p.parent().is_some_and(|up| up == dir || up.canonicalize().is_ok_and(|up| up == here));
         let steps: Vec<_> = paths
-            .into_iter()
+            .iter()
             .filter(|p| !(cut && is_here(p)))
             .filter_map(|from| {
+                let from = from.clone();
                 let to = dir.join(from.file_name()?);
                 Some(if cut { Operation::Move { from, to } } else { Operation::Copy { from, to } })
             })
@@ -554,8 +565,10 @@ impl Files {
             return;
         }
         if cut {
-            // Pegarlo otra vez ya no encontraría nada.
-            self.clipboard.clear();
+            let gone = |s: &Pane| paths.iter().any(|p| s.dir.starts_with(p));
+            if self.tab().side.as_ref().is_some_and(gone) {
+                self.close_side();
+            }
         }
         self.start(if cut { What::Move } else { What::Copy }, steps);
     }
@@ -565,6 +578,10 @@ impl Files {
         if paths.iter().any(|p| self.jobs.trashed(p).is_some()) {
             return self.ask_delete(paths);
         }
+        self.trash(paths);
+    }
+
+    fn trash(&mut self, paths: Vec<PathBuf>) {
         self.let_go(&paths);
         self.start(What::Trash, paths.into_iter().map(Operation::Trash).collect());
     }
@@ -635,6 +652,10 @@ impl Files {
             && let Some(dir) = self.paste_to.take()
         {
             let (paths, cut) = found.as_ref().map(jobs::from_clipboard).unwrap_or_default();
+            if cut {
+                // Pegarlo otra vez ya no encontraría nada.
+                self.clipboard.clear();
+            }
             self.paste(dir, paths, cut);
         }
         for job in self.jobs.listen() {
@@ -761,9 +782,11 @@ impl Files {
         for r in [top, bottom, left] {
             p.rect_filled(r, 0.0, pal.card);
         }
-        self.toolbar(ui, top, pal, actions);
+        // Dónde se puede soltar lo que haya encima; manda lo último que se apunta.
+        let mut targets = vec![];
+        self.toolbar(ui, top, pal, actions, &mut targets);
         if sidebar > 0.0 {
-            self.sidebar(ui, left, pal, actions);
+            self.sidebar(ui, left, pal, actions, &mut targets);
         }
 
         let area = Rect::from_min_max(left.right_top(), bottom.right_top());
@@ -782,6 +805,8 @@ impl Files {
             active: !on_side,
             thumbs: &mut self.thumbs,
             actions,
+            over: self.clipboard.over().map(|o| o.pos),
+            targets: &mut targets,
         };
         let split = |r: Rect| r.split_top_bottom_at_y(r.top() + HEAD);
         let (head, body) = split(main);
@@ -807,11 +832,12 @@ impl Files {
         let active = beside.filter(|_| on_side).unwrap_or(main);
         p.hline(active.x_range(), area.top() + 1.0, Stroke::new(2.0, pal.accent));
         self.path_field(ui, head, actions);
+        self.land(ui, targets, pal);
         p.hline(full.x_range(), bottom.top(), Stroke::new(1.0, line));
         self.footer(ui, bottom, pal, actions);
     }
 
-    fn toolbar(&mut self, ui: &Ui, bar: Rect, pal: &Palette, actions: &mut Vec<Action>) {
+    fn toolbar(&mut self, ui: &Ui, bar: Rect, pal: &Palette, actions: &mut Vec<Action>, targets: &mut Vec<(Rect, PathBuf)>) {
         let p = ui.painter();
         let settings = view::icon_button(ui, pos2(bar.right() - 30.0, bar.center().y), look::TUNE, "ajustes", pal, true);
         if settings.on_hover_text("Ajustes").clicked() {
@@ -862,6 +888,7 @@ impl Files {
             let galley = p.layout_job(view::elided(&title(&tab.main.dir), FontId::proportional(14.5), color, width));
             let rect = Rect::from_min_size(pos2(x, bar.top() + 7.0), vec2(galley.size().x + 32.0 + cross, 42.0));
             let r = ui.interact(rect, Id::unique(("pestaña", i)), Sense::CLICK);
+            targets.push((rect, tab.main.dir.clone()));
             if on || r.hovered() {
                 p.rect_filled(rect, 10.0, pal.hover);
             }
@@ -889,7 +916,7 @@ impl Files {
         }
     }
 
-    fn sidebar(&mut self, ui: &mut Ui, area: Rect, pal: &Palette, actions: &mut Vec<Action>) {
+    fn sidebar(&mut self, ui: &mut Ui, area: Rect, pal: &Palette, actions: &mut Vec<Action>, targets: &mut Vec<(Rect, PathBuf)>) {
         let tab = &self.tabs[self.current];
         // «Inicio» contiene a las demás: manda la más concreta.
         let inside = self.places.iter().filter(|l| tab.main.dir.starts_with(&l.path));
@@ -907,6 +934,7 @@ impl Files {
                 let (row, _) = ui.allocate_exact_size(vec2(area.width(), 44.0), Sense::hover());
                 let rect = row.shrink2(vec2(10.0, 0.0));
                 let r = ui.interact(rect, Id::unique(("lugar", i)), Sense::CLICK);
+                targets.push((rect.intersect(list), place.path.clone()));
                 let (p, on) = (ui.painter(), here == Some(&place.path));
                 if on || r.hovered() {
                     p.rect_filled(rect, 10.0, pal.hover);
@@ -980,7 +1008,7 @@ impl Files {
             }
         }
         let chosen: Vec<_> = self.tab().active().selection().map(|e| if e.kind == Kind::Folder { 0 } else { e.size }).collect();
-        let status = match &self.notice {
+        let status = match self.landing.as_ref().or(self.notice.as_ref()) {
             Some(text) => text.clone(),
             None if chosen.len() > 1 => match chosen.iter().sum() {
                 0 => format!("{} elegidos", view::thousands(chosen.len())),
@@ -991,7 +1019,7 @@ impl Files {
                 amount => format!("{} · {amount}", e.name),
             }),
         };
-        let color = if self.notice.is_some() { pal.highlight } else { pal.muted };
+        let color = if self.landing.is_some() || self.notice.is_some() { pal.highlight } else { pal.muted };
         label(p, bar.with_min_x(x + 12.0).with_max_x(bar.right() - PAD), &status, 13.5, color, Align::Max);
     }
 

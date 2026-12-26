@@ -6,7 +6,7 @@ use crate::{
     pane::{Order, Pane},
     places,
     thumbs::Thumbs,
-    window::{Action, Item},
+    window::{Action, Item, is_pulled},
 };
 use chrono::{Datelike, Local, TimeZone};
 use std::{
@@ -26,6 +26,8 @@ pub const ROW: f32 = 45.0;
 pub const TITLES: f32 = 36.0;
 pub const PAD: f32 = 16.0;
 const GAP: f32 = 8.0;
+/// Lo cerca del borde que hay que arrastrar algo para que la lista avance.
+const EDGE: f32 = 48.0;
 /// Fotos y vídeos, todos iguales. El ancho se ajusta un poco para llenar la fila.
 const TILE: egui::Vec2 = vec2(140.0, 92.0);
 /// Lo que tarda en avisar de que está leyendo: antes solo parpadearía.
@@ -42,6 +44,10 @@ pub struct View<'a> {
     pub active: bool,
     pub thumbs: &'a mut Thumbs,
     pub actions: &'a mut Vec<Action>,
+    /// Dónde está lo que se arrastra por encima, si hay algo.
+    pub over: Option<Pos2>,
+    /// Las carpetas a la vista en las que se puede soltar.
+    pub targets: &'a mut Vec<(Rect, PathBuf)>,
 }
 
 impl View<'_> {
@@ -53,6 +59,9 @@ impl View<'_> {
             self.actions.push(Action::Blank { side: self.side, at });
         } else if let (true, Some(at)) = (blank.clicked_by(PointerButton::Secondary), blank.interact_pointer_pos()) {
             self.actions.push(Action::MenuHere { side: self.side, at });
+        }
+        if !pane.found && pane.error.is_none() {
+            self.targets.push((area, pane.dir.clone()));
         }
         let wait = PATIENCE.saturating_sub(pane.opened.elapsed());
         let message = match &pane.error {
@@ -107,6 +116,18 @@ impl View<'_> {
                 }
             }
 
+            // Arrastrando no hay rueda: cerca de los bordes se desplaza sola.
+            if let Some(at) = self.over.filter(|at| area.contains(*at)) {
+                let up = if seen.top() > 0.5 { (area.top() + EDGE - at.y).max(0.0) } else { 0.0 };
+                let down = if height - seen.bottom() > 0.5 { (at.y - area.bottom() + EDGE).max(0.0) } else { 0.0 };
+                if up > 0.0 || down > 0.0 {
+                    // Cuanto más cerca del borde, más deprisa.
+                    let speed = 14.0 * ui.input(|i| i.stable_dt).min(0.05);
+                    ui.scroll_with_delta_animation(vec2(0.0, (up - down) * speed), ScrollAnimation::none());
+                    ui.ctx().request_repaint();
+                }
+            }
+
             let from = (seen.top() / step).max(0.0) as usize;
             let to = (seen.bottom() / step).ceil().max(0.0) as usize;
             for n in (from * across).min(shown)..(to * across).min(shown) {
@@ -122,6 +143,11 @@ impl View<'_> {
             for n in from.min(to)..to {
                 let entry = &pane.entries[pane.rows[n] as usize];
                 self.row(ui, line(n), entry, &columns, pane.chosen.contains(&entry.path));
+                if entry.kind == Kind::Folder {
+                    // Los títulos tapan las filas que pasan por debajo.
+                    let free = area.with_min_y((origin.y + photos).max(area.top()) + titles);
+                    self.targets.push((line(n).intersect(free), entry.path.clone()));
+                }
             }
             // Los títulos se quedan arriba al desplazarse.
             if titles > 0.0 {
@@ -174,6 +200,7 @@ impl View<'_> {
                 break;
             }
             let r = ui.interact(rect, Id::unique(("ruta", side, i)), Sense::CLICK);
+            self.targets.push((rect, dir.to_path_buf()));
             if r.hovered() {
                 p.rect_filled(rect, 7.0, pal.hover);
             }
@@ -202,6 +229,9 @@ impl View<'_> {
 
     fn respond(&mut self, r: &Response, entry: &Entry) {
         let item = || Item { path: entry.path.clone(), kind: entry.kind, side: self.side };
+        if is_pulled(r) {
+            return self.actions.push(Action::Drag { item: item(), copy: r.ctx.input(|i| i.modifiers.ctrl) });
+        }
         let Some(at) = r.interact_pointer_pos() else { return };
         let keys = r.ctx.input(|i| i.modifiers);
         if r.clicked() && (keys.ctrl || keys.shift) {
@@ -217,7 +247,7 @@ impl View<'_> {
 
     fn tile(&mut self, ui: &Ui, rect: Rect, entry: &Entry, on: bool, more: Option<usize>) {
         let (p, pal) = (ui.painter(), self.pal);
-        let r = ui.interact(rect, Id::unique(("pieza", self.side, &entry.path)), Sense::CLICK);
+        let r = ui.interact(rect, Id::unique(("pieza", self.side, &entry.path)), Sense::CLICK | Sense::DRAG);
         if !self.picture(p, rect, 12, entry) {
             p.rect_filled(rect, 12.0, pal.card);
             let icon = Rect::from_center_size(rect.center() - vec2(0.0, 8.0), vec2(30.0, 30.0));
@@ -305,7 +335,7 @@ impl View<'_> {
 
     fn row(&mut self, ui: &Ui, rect: Rect, entry: &Entry, c: &Columns, on: bool) {
         let (p, pal) = (ui.painter(), self.pal);
-        let r = ui.interact(rect, Id::unique(("fila", self.side, &entry.path)), Sense::CLICK);
+        let r = ui.interact(rect, Id::unique(("fila", self.side, &entry.path)), Sense::CLICK | Sense::DRAG);
         if on {
             p.rect_filled(rect, 0.0, if self.active { pal.accent.gamma_multiply(0.22) } else { pal.hover });
         } else if r.hovered() {

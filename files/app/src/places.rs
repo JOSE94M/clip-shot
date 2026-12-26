@@ -119,15 +119,17 @@ pub fn trash() -> PathBuf {
 
 /// Discos conectados: lo montado donde los escritorios ponen los USB y demás.
 fn mounts(text: &str) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = text
-        .lines()
-        .filter_map(|l| l.split(' ').nth(4))
-        .filter(|p| ["/media/", "/run/media/", "/mnt/"].iter().any(|start| p.starts_with(start)))
-        .map(|p| PathBuf::from(p.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")))
-        .collect();
+    let mut out = all_mounts(text);
+    out.retain(|p| ["/media", "/run/media", "/mnt"].iter().any(|up| p.starts_with(up) && p != Path::new(up)));
     out.sort();
     out.dedup();
     out
+}
+
+/// Todo lo que hay montado, según `/proc/self/mountinfo`.
+pub fn all_mounts(text: &str) -> Vec<PathBuf> {
+    let clean = |p: &str| p.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\");
+    text.lines().filter_map(|l| l.split(' ').nth(4)).map(|p| PathBuf::from(clean(p))).collect()
 }
 
 #[cfg(test)]
