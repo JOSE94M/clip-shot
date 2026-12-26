@@ -600,7 +600,14 @@ impl Files {
                 self.select(self.current);
             }
             Action::Hidden => {
-                self.order.hidden = !self.order.hidden;
+                let hidden = !self.order.hidden;
+                (self.order.hidden, self.config.hidden) = (hidden, hidden);
+                // Lo que se buscaba se vuelve a buscar, con ellos o sin ellos.
+                for tab in &mut self.tabs {
+                    if let Some(old) = tab.search.take() {
+                        tab.search = Some(Search::new(old.from.clone(), old.whole, hidden, &self.waker, old.query.clone()));
+                    }
+                }
                 self.select(self.current);
             }
             Action::Zoom(way) => {
@@ -1127,7 +1134,25 @@ impl Files {
             actions.push(Action::Tiles);
         }
 
-        let find = pos2(button.left() - 26.0, bar.center().y);
+        let eye = Rect::from_min_size(button.min - vec2(48.0, 0.0), vec2(42.0, 42.0));
+        let r = ui.interact(eye, Id::unique("ocultos"), Sense::CLICK);
+        if self.order.hidden || r.hovered() {
+            p.rect_filled(eye, 10.0, pal.hover);
+        }
+        let icon = Rect::from_center_size(eye.center(), vec2(20.0, 20.0));
+        let (color, tip) = match self.order.hidden {
+            true => (pal.accent, "Dejar de enseñar los archivos ocultos (Ctrl+H)"),
+            false => (pal.muted, "Enseñar los archivos ocultos (Ctrl+H)"),
+        };
+        look::paint(p, icon, look::EYE, color);
+        if !self.order.hidden {
+            look::paint(p, icon, look::SLASH, color);
+        }
+        if r.on_hover_text(tip).clicked() {
+            actions.push(Action::Hidden);
+        }
+
+        let find = pos2(eye.left() - 26.0, bar.center().y);
         let on = self.tabs[self.current].search.is_some();
         let r = view::icon_button(ui, find, look::FIND, "buscar", pal, true);
         if r.on_hover_text("Buscar aquí dentro (Ctrl+F)").clicked() {
@@ -1148,7 +1173,7 @@ impl Files {
         }
         x -= 12.0;
         let many = self.tabs.len() > 1;
-        let room = (button.left() - 100.0 - x) / self.tabs.len() as f32 - 4.0;
+        let room = (eye.left() - 100.0 - x) / self.tabs.len() as f32 - 4.0;
         for (i, tab) in self.tabs.iter().enumerate() {
             let on = i == self.current;
             let cross = if many { 26.0 } else { 0.0 };
@@ -1382,6 +1407,9 @@ impl Files {
         if self.preview.is_none() && hit(ctrl | Modifiers::SHIFT, Key::F) {
             return actions.push(Action::SearchWhole);
         }
+        if self.preview.is_none() && hit(ctrl, Key::H) {
+            return actions.push(Action::Hidden);
+        }
         if self.preview.is_none() && self.tab().search.is_some() && hit(alt, Key::R) {
             return actions.push(Action::SearchRegex);
         }
@@ -1417,7 +1445,6 @@ impl Files {
             on(ctrl, Key::T, Action::NewTab(places::home()));
             on(ctrl, Key::W, Action::CloseTab(self.current));
             on(ctrl, Key::L, Action::EditPath);
-            on(ctrl, Key::H, Action::Hidden);
             on(ctrl, Key::R, Action::Reload);
             on(alt, Key::ArrowLeft, Action::History(false));
             on(alt, Key::ArrowRight, Action::History(true));
@@ -1485,8 +1512,8 @@ impl Files {
         });
     }
 
-    pub fn zoom(&self) -> u32 {
-        self.config.zoom
+    pub fn config(&self) -> &Config {
+        &self.config
     }
 
     fn arrow(&mut self, key: Key, extend: bool, actions: &mut Vec<Action>) {

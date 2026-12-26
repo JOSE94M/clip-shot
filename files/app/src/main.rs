@@ -130,16 +130,14 @@ fn main() -> Result<()> {
         Default::default()
     });
     let cache = places::xdg("XDG_CACHE_HOME", ".cache").join("thumbnails");
-    let zoom = config.zoom;
+    let before = config.clone();
     let (width, height) = window::SIZE;
     let placement = Placement::Toplevel { title: "Archivos".into(), app_id: settings::APP.into(), width, height };
     let mut files = window::Files::new(paths, how, config, cache, places::trash());
     let result = ui_kit::run(&mut files, placement, None);
     // Si el escritorio cierra de golpe, que no queden copias a medias.
     files.stop();
-    if files.zoom() != zoom {
-        settings::Config::keep_zoom(files.zoom())?;
-    }
+    files.config().keep(&before)?;
     result
 }
 

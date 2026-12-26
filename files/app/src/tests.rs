@@ -504,7 +504,7 @@ fn el_zoom_agranda_los_archivos_sin_perder_el_sitio() {
         let mut name = under(&mut s);
         for (key, zoom) in [(Key::Plus, 125), (Key::Plus, 150), (Key::Minus, 125), (Key::Minus, 100), (Key::Minus, 80), (Key::Num0, 100)] {
             s.key(Modifiers::CTRL, key);
-            assert_eq!(s.app.zoom(), zoom);
+            assert_eq!(s.app.config().zoom, zoom);
             if name.starts_with('t') {
                 assert_eq!(under(&mut s), name, "{zoom}");
             } else {
@@ -520,24 +520,59 @@ fn el_zoom_agranda_los_archivos_sin_perder_el_sitio() {
     let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
     let before = top(&mut s);
     wheel(&mut s, 45.0, ctrl);
-    assert_eq!(s.app.zoom(), 125);
+    assert_eq!(s.app.config().zoom, 125);
     wheel(&mut s, -20.0, ctrl);
-    assert_eq!(s.app.zoom(), 125);
+    assert_eq!(s.app.config().zoom, 125);
     wheel(&mut s, -20.0, ctrl);
-    assert_eq!(s.app.zoom(), 100);
+    assert_eq!(s.app.config().zoom, 100);
     assert!((top(&mut s) - before).abs() < 60.0, "con Ctrl no se desplaza");
     (0..9).for_each(|_| wheel(&mut s, 45.0, ctrl));
-    assert_eq!(s.app.zoom(), 300);
+    assert_eq!(s.app.config().zoom, 300);
     (0..9).for_each(|_| wheel(&mut s, -45.0, ctrl));
-    assert_eq!(s.app.zoom(), 80);
+    assert_eq!(s.app.config().zoom, 80);
     // Arriba del todo se queda arriba.
     s.key(Modifiers::NONE, Key::Home);
     s.key(Modifiers::CTRL, Key::Plus);
-    assert_eq!((top(&mut s), s.app.zoom()), (0.0, 100));
+    assert_eq!((top(&mut s), s.app.config().zoom), (0.0, 100));
     // Con una pregunta delante, no.
     s.app.apply(Action::NewFolder, 0.0);
     s.key(Modifiers::CTRL, Key::Plus);
-    assert_eq!(s.app.zoom(), 100);
+    assert_eq!(s.app.config().zoom, 100);
+}
+
+#[test]
+fn los_ocultos_se_ven_con_ctrl_h_y_con_el_ojo() {
+    let mut s = Screen::new("ocultos");
+    fs::write(s.root.join(".secreto.txt"), "x").unwrap();
+    s.key(Modifiers::CTRL, Key::R);
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let seen = |s: &mut Screen| {
+        let pane = s.app.tab().active();
+        pane.rows.iter().any(|i| pane.entries[*i as usize].name == ".secreto.txt")
+    };
+    assert!(!seen(&mut s));
+    s.key(ctrl, Key::H);
+    assert!(seen(&mut s) && s.app.config().hidden);
+    s.key(ctrl, Key::H);
+    assert!(!seen(&mut s) && !s.app.config().hidden);
+    // El ojo, junto a «Miniaturas», también en una ventana estrecha.
+    for (size, left) in [(WINDOW, 217.0), (vec2(560.0, 420.0), 125.0)] {
+        s.size = size;
+        s.settle();
+        for on in [true, false] {
+            s.click(pos2(size.x - left, BAR / 2.0));
+            assert_eq!(seen(&mut s), on, "{size}");
+        }
+    }
+    // Buscando, vuelve a buscar sin borrar lo escrito.
+    s.key(ctrl, Key::F);
+    s.frame(vec![Event::Text("secreto".into())]);
+    s.settle();
+    for on in [true, false] {
+        s.key(ctrl, Key::H);
+        assert_eq!(seen(&mut s), on);
+        assert!(s.app.tab().search.as_ref().unwrap().query.text == "secreto");
+    }
 }
 
 /// Guarda en `SALIDA` cómo se ve cada parte, con la carpeta de `MEDIR`.

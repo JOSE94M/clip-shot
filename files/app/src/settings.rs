@@ -42,13 +42,24 @@ impl Config {
         Ok(toml::from_str(&std::fs::read_to_string(path)?)?)
     }
 
-    /// Guarda solo el tamaño: otra ventana puede haber cambiado lo demás.
-    pub fn keep_zoom(zoom: u32) -> Result<()> {
-        Self::write_zoom(&ui_kit::config_path(APP, "config.toml"), zoom)
+    /// Guarda lo que ha cambiado sin pasar por los ajustes, y solo eso: otra
+    /// ventana puede haber cambiado lo demás.
+    pub fn keep(&self, before: &Self) -> Result<()> {
+        self.keep_at(&ui_kit::config_path(APP, "config.toml"), before)
     }
 
-    fn write_zoom(path: &Path, zoom: u32) -> Result<()> {
-        ui_kit::write_config(path, &Self { zoom, ..Self::read(path)? })
+    fn keep_at(&self, path: &Path, before: &Self) -> Result<()> {
+        if (self.zoom, self.hidden) == (before.zoom, before.hidden) {
+            return Ok(());
+        }
+        let mut saved = Self::read(path)?;
+        if self.zoom != before.zoom {
+            saved.zoom = self.zoom;
+        }
+        if self.hidden != before.hidden {
+            saved.hidden = self.hidden;
+        }
+        ui_kit::write_config(path, &saved)
     }
 
     /// En qué tamaño de `ZOOMS` está, o el más parecido.
@@ -93,7 +104,7 @@ impl Settings {
             }
             section(ui, "Qué se ve");
             switch(ui, &mut c.tiles, "Fotos y vídeos en mosaico", "Si lo desactivas, salen en la lista como los demás.");
-            switch(ui, &mut c.hidden, "Archivos ocultos", "Los que empiezan por un punto. También con Ctrl+H.");
+            switch(ui, &mut c.hidden, "Archivos ocultos", "Los que empiezan por un punto. También con el ojo de arriba o Ctrl+H.");
             section(ui, "Tamaño de los archivos");
             if let Some(i) = ui_kit::tabs(ui, &ZOOMS.map(|z| format!("{z} %")).each_ref().map(String::as_str), c.zoom_step()) {
                 c.zoom = ZOOMS[i];
@@ -136,15 +147,19 @@ mod tests {
         let c = Config { hidden: true, tiles: false, sort: By::Size, descending: true, zoom: 150 };
         ui_kit::write_config(&path, &c).unwrap();
         assert_eq!(Config::read(&path).unwrap(), c);
-        Config::write_zoom(&path, 80).unwrap();
-        assert_eq!(Config::read(&path).unwrap(), Config { zoom: 80, ..c });
+        // Una ventana cambia el tamaño y otra, abierta antes, enseña los ocultos.
+        let start = Config::default();
+        Config { zoom: 80, ..start.clone() }.keep_at(&path, &start).unwrap();
+        assert_eq!(Config::read(&path).unwrap(), Config { zoom: 80, ..c.clone() });
+        Config { hidden: false, ..c.clone() }.keep_at(&path, &c).unwrap();
+        assert_eq!(Config::read(&path).unwrap(), Config { zoom: 80, hidden: false, ..c });
         // De una versión anterior, o escrito a mano.
         std::fs::write(&path, "hidden = true").unwrap();
         assert_eq!(Config::read(&path).unwrap(), Config { hidden: true, ..Config::default() });
         assert_eq!([0, 100, 110, 9999].map(|zoom| ZOOMS[Config { zoom, ..Config::default() }.zoom_step()]), [80, 100, 100, 300]);
         std::fs::write(&path, "sort = \"inventado\"").unwrap();
         assert!(Config::read(&path).is_err());
-        assert!(Config::write_zoom(&path, 80).is_err(), "no se pisa lo que no se entiende");
+        assert!(Config { zoom: 80, ..start.clone() }.keep_at(&path, &start).is_err(), "no se pisa lo que no se entiende");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
