@@ -249,7 +249,9 @@ fn tema_previsualizado_no_cambia_los_sensores_y_se_puede_cancelar() {
     let initial = ui_kit::current_theme();
     let config = pulse.config.clone();
     pulse.settings = Some(2);
-    press(&mut pulse, 224., 202.);
+    // «Común» va delante de los temas, que pueden ser más o menos.
+    let width = 404. / (ui_kit::PRESETS.len() + 1) as f32;
+    press(&mut pulse, 22. + 2.5 * width, 202.);
     assert_eq!(pulse.draft.tema.as_deref(), Some("Cobre"));
     assert_eq!(ui_kit::current_theme(), ui_kit::Theme::preset(1));
     let raw = toml::to_string(&pulse.draft).unwrap();

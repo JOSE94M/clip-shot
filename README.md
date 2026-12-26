@@ -8,17 +8,19 @@ Historial del portapapeles, capturas con anotaciones, reloj con cuentas atrás y
 
 ```bash
 ./packaging/deb.sh
-sudo apt install ./dist/clip-rs_0.6.0_amd64.deb ./dist/shot-rs_0.6.0_amd64.deb ./dist/clock-rs_0.6.0_amd64.deb ./dist/files-rs_0.6.0_amd64.deb
+sudo apt install ./dist/clip-rs_0.7.0_amd64.deb ./dist/shot-rs_0.7.0_amd64.deb ./dist/clock-rs_0.7.0_amd64.deb ./dist/files-rs_0.7.0_amd64.deb
 clip-rs autostart on
 ```
 
 Para hacer solo uno: `./packaging/deb.sh files-rs`.
 
+El monitor de recursos para la barra, [Pulso](pulso/README.md), se compila aparte: `cd pulso && ./instalar.sh`.
+
 En Arch o CachyOS: `cd packaging && makepkg -si`.
 
 Si actualizas desde la 0.5 y ya usas el servicio de clip-rs, ejecuta una vez `systemctl --user restart clip-rs` para cargar el binario nuevo.
 
-## Ajustes de la versión 0.6.0
+## Ajustes
 
 Usa el engranaje de la parte inferior del historial, de la barra de captura o de la esquina superior derecha del reloj. En shot-rs también puedes ejecutar `shot-rs settings`.
 
@@ -26,7 +28,7 @@ Usa el engranaje de la parte inferior del historial, de la barra de captura o de
 - **shot-rs** permite elegir carpeta, plantilla y formato con un ejemplo del nombre disponible. La lupa se actualiza al volver a la selección. Los cambios de puntero y de estilo inicial de dibujo se aplican a la siguiente captura. También se puede activar la copia al guardar y el aviso.
 - **clock-rs** permite silenciar los avisos, elegir y probar tres sonidos del sistema, cambiar la duración de 1 a 3600 segundos y posponer entre 1 y 1440 minutos. Los cambios se aplican al abrir el siguiente aviso.
 
-En **Apariencia**, elige Ciruela (de fábrica), Cobre, Cereza o Grafito. Pulsa una muestra o escribe `#RRGGBB` para personalizar fondo, tarjetas, texto y acento. El panel calcula los tonos secundarios y mantiene la última vista previa válida si el contraste del texto baja de 4,5 a 1. «Guardar» conserva los cambios. «Cerrar» o Esc descartan los cambios pendientes. «Usar estos colores en las otras apps» copia inmediatamente solo la paleta. Las demás aplicaciones la leen al abrirse. Los colores de anotación son independientes.
+En **Apariencia**, elige Ciruela (de fábrica), Cobre, Cereza, Grafito o Noche. Pulsa una muestra o escribe `#RRGGBB` para personalizar fondo, tarjetas, texto y acento. El panel calcula los tonos secundarios y mantiene la última vista previa válida si el contraste del texto baja de 4,5 a 1. «Guardar» conserva los cambios. «Cerrar» o Esc descartan los cambios pendientes. «Usar estos colores en las otras apps» copia inmediatamente solo la paleta. Las demás aplicaciones la leen al abrirse. Los colores de anotación son independientes.
 
 Cada app guarda sus colores en `~/.config/<app>/theme.toml`, junto a `config.toml`. Se respeta `XDG_CONFIG_HOME`. La 0.6 mantiene los campos anteriores de clip-rs y shot-rs. Si vuelves a la 0.5, las versiones antiguas ignoran el tema y los ajustes nuevos del reloj. No hay que quitar campos de los archivos existentes.
 
@@ -73,6 +75,7 @@ El ojo de la barra o Ctrl+H enseñan y esconden los archivos ocultos, también a
 - `clip/`: `core` (tipos y configuración), `wayland` (data-control, app activa, pegado), `storage` (SQLite e imágenes por hash), `ipc` (socket), `ui`, `app`.
 - `shot/`: `capture` (ext-image-copy-capture → wlr-screencopy → portal), `editor` (escena vectorial), `export`, `config`, `ui`, `app`.
 - `files/`: `app` (ventana), `index` (buscador de todo el disco), `ops` (copiar, mover, papelera y deshacer).
+- `pulso/`: CPU, GPU, RAM y red en el panel de COSMIC, en una ventana o en Waybar. Es un proyecto aparte que usa `ui-kit`.
 - `clock/`: `alerts` (tiempos y archivo), `schedule` (systemd), `window`, `ring` (aviso y sonido).
 
 El demonio de clip-rs no tiene interfaz: el proceso que lanza el atajo dibuja la ventana y termina al cerrarla. shot-rs no tiene demonio. Entrega las capturas a clip-rs por `$XDG_RUNTIME_DIR/clip-rs.sock`; si no está, un proceso propio sirve el portapapeles hasta que se copie otra cosa.

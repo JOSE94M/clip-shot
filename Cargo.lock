@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "clip-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "clip-ipc"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "rustix",
@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "clip-rs"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clip-core",
@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "clip-storage"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "clip-ui"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clip-core",
@@ -418,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "clip-wayland"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clip-core",
@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "clock-rs"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -758,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "files-index"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "nucleo-matcher",
  "regex",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "files-ops"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "rustix",
@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "files-rs"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1744,7 +1744,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "shot-capture"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "cosmic-protocols",
@@ -1758,7 +1758,7 @@ dependencies = [
 
 [[package]]
 name = "shot-config"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1768,7 +1768,7 @@ dependencies = [
 
 [[package]]
 name = "shot-editor"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "epaint_default_fonts",
  "tiny-skia",
@@ -1777,7 +1777,7 @@ dependencies = [
 
 [[package]]
 name = "shot-export"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clip-core",
@@ -1790,7 +1790,7 @@ dependencies = [
 
 [[package]]
 name = "shot-rs"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "shot-capture",
@@ -1802,7 +1802,7 @@ dependencies = [
 
 [[package]]
 name = "shot-ui"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "image",
@@ -2114,7 +2114,7 @@ dependencies = [
 
 [[package]]
 name = "ui-kit"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "bytemuck",

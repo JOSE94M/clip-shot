@@ -1,11 +1,11 @@
 [package]
 name = "pulso-rs"
-version = "0.1.0"
+version = "0.7.0"
 license = "MIT"
 edition = "2024"
 description = "Monitor de CPU, GPU, RAM y red para el panel de COSMIC"
 
-# Se compila aparte mientras se integran las ramas del gestor.
+# Se compila aparte, con su propio instalador.
 [workspace]
 resolver = "3"
 
