@@ -22,6 +22,9 @@ pub struct Options {
     pub hidden: bool,
     /// Nombres exactos que se omiten en cualquier nivel, incluidos sus descendientes.
     pub skip: Vec<OsString>,
+    /// Rutas completas en las que no se entra. No se llega a preguntar por ellas:
+    /// una red caída podría no contestar.
+    pub avoid: Vec<PathBuf>,
 }
 
 impl Default for Options {
@@ -37,6 +40,7 @@ impl Default for Options {
             ]
             .map(OsString::from)
             .into(),
+            avoid: Vec::new(),
         }
     }
 }
@@ -119,6 +123,12 @@ impl Index {
                 continue;
             }
             let Ok(fd) = dir.fd() else { continue };
+            let avoided = options.avoid.iter().any(|path| {
+                path.file_name() == Some(raw) && path.parent() == Some(&index.path(*parent))
+            });
+            if avoided {
+                continue;
+            }
             let is_dir = match entry.file_type() {
                 FileType::Unknown => statat(fd, name, AtFlags::SYMLINK_NOFOLLOW)
                     .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Directory),
@@ -301,5 +311,43 @@ mod tests {
         assert_eq!(found.hits[0].path, root.path().join("factura"));
         assert_eq!(found.hits[1].path, root.path().join("factura.pdf"));
         assert_eq!(found.hits[2].typos, 2);
+    }
+
+    #[test]
+    fn no_entra_en_las_rutas_que_se_evitan() {
+        let root = tempdir().unwrap();
+        for dir in ["red/fotos", "a/red/fotos"] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        let options = Options {
+            avoid: vec![root.path().join("red")],
+            ..Options::default()
+        };
+        let index = Index::build(root.path(), &options, &AtomicBool::new(false)).unwrap();
+        let found: Vec<_> = index.find("fotos", 9).hits.into_iter().map(|h| h.path).collect();
+        assert_eq!(found, [root.path().join("a/red/fotos")]);
+        assert_eq!(index.stats().0, 3);
+    }
+
+    /// Todo el equipo: `cargo test --release -p files-index -- --ignored --nocapture medir_todo`
+    #[test]
+    #[ignore]
+    fn medir_todo() {
+        let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let virtual_ = |l: &&str| !["ext4", "vfat", "btrfs", "xfs"].contains(&l.split(" - ").nth(1).unwrap().split(' ').next().unwrap());
+        let avoid: Vec<_> = mounts.lines().filter(virtual_).map(|l| l.split(' ').nth(4).unwrap().into()).collect();
+        for hidden in [false, true, false] {
+            let options = Options { hidden, avoid: avoid.clone(), ..Options::default() };
+            let start = std::time::Instant::now();
+            let index = Index::build(Path::new("/"), &options, &AtomicBool::new(false)).unwrap();
+            let (names, bytes) = index.stats();
+            print!("ocultos {hidden}: {names} nombres, {:.0} MB, {:.2?}; ", bytes as f64 / 1e6, start.elapsed());
+            for query in ["factra", "a"] {
+                let start = std::time::Instant::now();
+                let found = index.find(query, 300);
+                print!("«{query}» {} en {:.0?}; ", found.total, start.elapsed());
+            }
+            println!();
+        }
     }
 }

@@ -383,6 +383,46 @@ fn buscar_encuentra_parecidos_y_lleva_a_ellos() {
     s.expect("a/b/c/d", "-");
 }
 
+/// Lee todos los discos: `--ignored buscar_en_todo`.
+#[test]
+#[ignore]
+fn buscar_en_todo_el_equipo_y_volver() {
+    let mut s = Screen::with_files("buscar-todo");
+    let ready = |s: &mut Screen| {
+        let start = Instant::now();
+        while s.app.busy && start.elapsed() < Duration::from_secs(40) {
+            s.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        s.settle();
+    };
+    s.key(CTRL, Key::F);
+    s.write("passwd");
+    assert_eq!(s.app.tab().active().len(), 0);
+    // Sin soltar el texto, en todo el equipo; y otra vez, solo aquí.
+    let keys = CTRL | SHIFT;
+    let press = Event::Key { key: Key::F, physical_key: None, pressed: true, repeat: false, modifiers: keys };
+    s.frame(vec![Event::ModifiersChanged(keys), press.clone()]);
+    s.frame(vec![Event::ModifiersChanged(NONE)]);
+    ready(&mut s);
+    let found: Vec<_> = s.app.tab().active().entries.iter().map(|e| e.path.clone()).collect();
+    assert!(found.contains(&"/etc/passwd".into()), "{found:?}");
+    assert!(!found.iter().any(|p| ["/proc", "/sys", "/run"].iter().any(|up| p.starts_with(up))));
+    if let Ok(out) = std::env::var("SALIDA") {
+        s.painter = Some(ui_kit::Painter::default());
+        s.ctx = egui::Context::default();
+        ui_kit::dark_theme(&s.ctx);
+        s.save(&format!("{out}/todo.png"));
+    }
+    s.frame(vec![Event::ModifiersChanged(keys), press]);
+    s.frame(vec![Event::ModifiersChanged(NONE)]);
+    ready(&mut s);
+    let root = s.root.clone();
+    let search = s.app.tab().search.as_ref().unwrap();
+    assert_eq!((search.whole, search.text.as_str(), search.pane.len()), (false, "passwd", 0));
+    assert_eq!(search.pane.dir, root.canonicalize().unwrap());
+}
+
 /// Guarda en `SALIDA` cómo se ve lo que pregunta la ventana.
 #[test]
 #[ignore]

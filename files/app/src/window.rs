@@ -85,6 +85,8 @@ pub enum Action {
     Undo,
     Properties,
     Search,
+    /// Pasa de buscar aquí a buscar en todo el equipo, o al revés.
+    SearchWhole,
     CloseSearch,
     /// Ir a donde está y dejarlo elegido.
     Reveal(PathBuf),
@@ -415,8 +417,19 @@ impl Files {
                 let tab = self.tab();
                 match &mut tab.search {
                     Some(search) => search.focus = true,
-                    None => tab.search = Some(Search::new(tab.active().dir.clone(), hidden, &waker)),
+                    None => tab.search = Some(Search::new(tab.active().dir.clone(), false, hidden, &waker)),
                 }
+            }
+            Action::SearchWhole => {
+                let (hidden, waker) = (self.order.hidden, self.waker.clone());
+                let tab = self.tab();
+                let (from, whole, text) = match tab.search.take() {
+                    Some(old) => (old.from.clone(), !old.whole, old.text.clone()),
+                    None => (tab.active().dir.clone(), true, String::new()),
+                };
+                let mut search = Search::new(from, whole, hidden, &waker);
+                search.text = text;
+                tab.search = Some(search);
             }
             Action::CloseSearch => self.tab().search = None,
             Action::Reveal(path) => {
@@ -1084,6 +1097,9 @@ impl Files {
         if self.choice.is_some() || self.is_asking() {
             return;
         }
+        if self.preview.is_none() && hit(ctrl | Modifiers::SHIFT, Key::F) {
+            return actions.push(Action::SearchWhole);
+        }
         // Mientras se escribe lo que se busca, solo se recorren los resultados.
         let writing = self.tab().search.is_some() && ui.ctx().text_edit_focused();
         let extend = ui.input(|i| i.modifiers.shift);
@@ -1487,11 +1503,25 @@ fn search_field(ui: &mut Ui, head: Rect, search: &mut Search, pal: &Palette, act
         (_, n) => format!("{n} resultados"),
     };
     let count = head.with_min_x(head.right() - 180.0).with_max_x(head.right() - 52.0);
+    let wide = head.width() > 620.0;
+    let chip = Rect::from_min_size(pos2(count.left() - if wide { 150.0 } else { 44.0 }, head.top() + 7.0), vec2(if wide { 146.0 } else { 40.0 }, 34.0));
+    let r = ui.interact(chip, Id::unique("todo el equipo"), Sense::CLICK);
+    if search.whole || r.hovered() {
+        ui.painter().rect_filled(chip, 9.0, pal.hover);
+    }
+    let (ink, mark) = if search.whole { (pal.text, pal.accent) } else { (pal.muted, pal.muted) };
+    look::paint(ui.painter(), Rect::from_center_size(pos2(chip.left() + 20.0, chip.center().y), vec2(17.0, 17.0)), look::DISK, mark);
+    if wide {
+        label(ui.painter(), chip.with_min_x(chip.left() + 38.0), "Todo el equipo", 14.0, ink, Align::Min);
+    }
+    if r.on_hover_text("Buscar en todos los discos, no solo aquí (Ctrl+Mayús+F)").clicked() {
+        actions.push(Action::SearchWhole);
+    }
     label(ui.painter(), count, &status, 13.0, pal.muted, Align::Max);
     let icon = Rect::from_center_size(pos2(head.left() + PAD + 9.0, head.center().y), vec2(18.0, 18.0));
     look::paint(ui.painter(), icon, look::FIND, pal.accent);
-    let rect = Rect::from_min_max(pos2(icon.right() + 8.0, head.top() + 8.0), pos2(count.left() - 8.0, head.bottom() - 8.0));
-    let hint = format!("Buscar en «{}»", title(&search.pane.dir));
+    let rect = Rect::from_min_max(pos2(icon.right() + 8.0, head.top() + 8.0), pos2(chip.left() - 8.0, head.bottom() - 8.0));
+    let hint = if search.whole { "Buscar en todo el equipo".into() } else { format!("Buscar en «{}»", title(&search.pane.dir)) };
     let edit = egui::TextEdit::singleline(&mut search.text).id(Id::unique("buscar texto")).hint_text(hint);
     let r = ui.put(rect, edit.font(FontId::proportional(14.5)).margin(vec2(10.0, 7.0)));
     if std::mem::take(&mut search.focus) {

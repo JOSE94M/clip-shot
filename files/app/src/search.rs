@@ -1,9 +1,11 @@
-//! Buscar por nombre en una carpeta y todo lo que tiene dentro. Los nombres se
+//! Buscar por nombre en una carpeta y todo lo que tiene dentro, o en todos los
+//! discos del equipo. Los nombres se
 //! leen al abrir la búsqueda, en otro hilo, y se sueltan al cerrarla.
 
-use crate::{Waker, folder::Entry, pane::Pane};
+use crate::{Waker, folder::Entry, pane::Pane, places};
 use files_index::{Index, Options};
 use std::{
+    fs,
     path::PathBuf,
     sync::{
         Arc,
@@ -26,6 +28,9 @@ pub struct Search {
     /// El campo tiene que recibir el teclado.
     pub focus: bool,
     pub pane: Pane,
+    /// La carpeta desde la que se busca, y si se busca en todo el equipo.
+    pub from: PathBuf,
+    pub whole: bool,
     /// Todas las coincidencias, aunque no se enseñen.
     pub total: usize,
     queries: Sender<String>,
@@ -37,18 +42,19 @@ pub struct Search {
 }
 
 impl Search {
-    pub fn new(dir: PathBuf, hidden: bool, waker: &Waker) -> Self {
+    pub fn new(from: PathBuf, whole: bool, hidden: bool, waker: &Waker) -> Self {
         let (queries, incoming) = channel::<String>();
         let (tx, results) = channel();
         let (cancel, waker) = (Arc::new(AtomicBool::new(false)), waker.clone());
         // Con un enlace como raíz no se leería nada.
-        let root = dir.canonicalize().unwrap_or(dir);
+        let root = if whole { "/".into() } else { from.canonicalize().unwrap_or(from.clone()) };
         let mut pane = Pane::found(root.clone());
         pane.empty = "Escribe parte de un nombre, aunque no sea exacto.";
         pane.listed = true;
         let stop = cancel.clone();
         std::thread::spawn(move || {
-            let options = Options { hidden, ..Options::default() };
+            let mounts = if whole { fs::read_to_string("/proc/self/mountinfo").unwrap_or_default() } else { String::new() };
+            let options = Options { hidden, avoid: places::not_disks(&mounts), ..Options::default() };
             let Some(index) = Index::build(&root, &options, &stop) else { return };
             while let Ok(mut text) = incoming.recv() {
                 // Si se ha seguido escribiendo, solo cuenta lo último.
@@ -64,7 +70,7 @@ impl Search {
                 waker.wake();
             }
         });
-        Self { text: String::new(), focus: true, pane, total: 0, queries, results, asked: String::new(), pending: false, cancel }
+        Self { text: String::new(), focus: true, pane, from, whole, total: 0, queries, results, asked: String::new(), pending: false, cancel }
     }
 
     /// Pregunta si ha cambiado el texto y recoge la respuesta. Devuelve si falta algo.

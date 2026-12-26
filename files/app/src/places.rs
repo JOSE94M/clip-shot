@@ -126,6 +126,21 @@ fn mounts(text: &str) -> Vec<PathBuf> {
     out
 }
 
+/// Lo montado que no es un disco: el sistema, contenedores y carpetas de red.
+/// Se dejan los que tienen un disco dentro, como `/run` con los USB.
+pub fn not_disks(text: &str) -> Vec<PathBuf> {
+    const DISKS: [&str; 16] = [
+        "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "zfs", "bcachefs", "jfs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk",
+        "iso9660", "udf",
+    ];
+    let is_disk = |l: &str| l.split_once(" - ").and_then(|(_, end)| end.split(' ').next()).is_some_and(|kind| DISKS.contains(&kind));
+    let (disks, others): (Vec<_>, Vec<_>) = text.lines().map(|l| (is_disk(l), all_mounts(l))).partition(|(disk, _)| *disk);
+    let disks: Vec<_> = disks.into_iter().flat_map(|(_, path)| path).collect();
+    let mut out: Vec<_> = others.into_iter().flat_map(|(_, path)| path).collect();
+    out.retain(|p| !disks.iter().any(|d| d.starts_with(p)));
+    out
+}
+
 /// Todo lo que hay montado, según `/proc/self/mountinfo`.
 pub fn all_mounts(text: &str) -> Vec<PathBuf> {
     let clean = |p: &str| p.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\");
@@ -151,6 +166,9 @@ mod tests {
         let info = "36 35 8:1 / / rw - ext4 /dev/a rw\n90 36 8:17 / /run/media/ana/MI\\040USB rw - vfat /dev/b rw\n\
                     91 36 0:5 / /run/media/ana/MI\\040USB rw - vfat /dev/b rw\n92 36 0:6 / /mediateca rw - ext4 /dev/c rw\n";
         assert_eq!(mounts(info), [PathBuf::from("/run/media/ana/MI USB")]);
+        let info = format!("{info}1 0 0:1 / /proc rw - proc proc rw\n2 0 0:2 / /run rw shared:5 - tmpfs tmpfs rw\n\
+                            3 0 0:3 / /run/user/1 rw - tmpfs t rw\n4 0 0:4 / /home/ana/nas rw - cifs //nas rw\n");
+        assert_eq!(not_disks(&info), ["/proc", "/run/user/1", "/home/ana/nas"].map(PathBuf::from));
     }
 
     #[test]

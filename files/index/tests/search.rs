@@ -61,6 +61,7 @@ fn respeta_ocultos_y_exclusiones_en_cada_nivel() {
     let options = Options {
         hidden: true,
         skip: vec!["normal".into(), "Foto.png".into()],
+        ..Options::default()
     };
     let index = Index::build(dir.path(), &options, &AtomicBool::new(false)).unwrap();
     assert_eq!(index.find("foto", 10).total, 4);

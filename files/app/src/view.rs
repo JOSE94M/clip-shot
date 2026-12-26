@@ -355,7 +355,8 @@ impl View<'_> {
         let mut middle = rect.center().y;
         if let Some(root) = &c.found {
             let up = entry.path.parent().unwrap_or(root);
-            let place = up.strip_prefix(root).unwrap_or(up).to_string_lossy();
+            let whole = root == Path::new("/");
+            let place = if whole { up } else { up.strip_prefix(root).unwrap_or(up) }.to_string_lossy();
             let line = Rect::from_min_max(pos2(left, middle + 2.0), pos2(end, rect.bottom() - 3.0));
             label(p, line, if place.is_empty() { "En esta carpeta" } else { &place }, 12.0, pal.muted, Align::Min);
             middle -= 8.0;
