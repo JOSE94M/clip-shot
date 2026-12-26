@@ -425,6 +425,16 @@ fn capturas_de_operaciones() {
     s.app.apply(Action::MenuHere { side: false, at: pos2(560.0, 500.0) }, 0.0);
     save(&mut s, "menu-carpeta");
     s.key(NONE, Key::Escape);
+    s.app.apply(Action::OpenWith(s.root.join("1.txt")), 0.0);
+    save(&mut s, "abrir-con");
+    s.frame(vec![Event::PointerMoved(pos2(640.0, 440.0))]);
+    for _ in 0..12 {
+        let delta = vec2(0.0, -60.0);
+        let (unit, phase, source) = (MouseWheelUnit::Point, TouchPhase::Move, MouseWheelSource::Unknown);
+        s.frame(vec![Event::MouseWheel { unit, delta, phase, source, modifiers: NONE }]);
+    }
+    save(&mut s, "abrir-con-abajo");
+    s.key(NONE, Key::Escape);
     s.key(CTRL, Key::F);
     s.write("txt");
     save(&mut s, "buscar");

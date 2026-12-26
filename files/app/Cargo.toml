@@ -19,3 +19,5 @@ jpeg-decoder = { version = "0.3", default-features = false }
 md5 = "0.8"
 # Los datos de texto que exige la caché de miniaturas común.
 png = "0.18"
+# Muchas aplicaciones solo traen su icono en SVG. Sin fuentes ni imágenes dentro.
+resvg = { version = "0.51", default-features = false }

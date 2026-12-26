@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod folder;
+mod icons;
 mod jobs;
 mod look;
 mod open;

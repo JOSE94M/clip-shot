@@ -6,7 +6,7 @@ use crate::{
     Waker, background,
     folder::{By, Kind, fold},
     jobs::{self, Jobs, What, items},
-    look, open,
+    icons, look, open,
     pane::{Order, Pane},
     place::{History, Place},
     places::{self, Location},
@@ -28,8 +28,8 @@ use std::{
 use ui_kit::{
     App, Clipboard, Palette,
     egui::{
-        self, Align, Align2, Color32, Event, FontId, Id, Key, Modifiers, Order as Layer, PointerButton, Pos2, Rect,
-        RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, epaint::RectShape, pos2, vec2,
+        self, Align, Align2, Color32, ColorImage, Event, FontId, Id, Key, Modifiers, Order as Layer, PointerButton, Pos2, Rect,
+        RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui, UiBuilder, epaint::RectShape, pos2, vec2,
     },
     palette,
 };
@@ -43,6 +43,8 @@ const BESIDE_MIN: f32 = 372.0;
 const BAR: f32 = 56.0;
 /// Por debajo de este ancho sobra la barra lateral.
 const NARROW: f32 = 760.0;
+/// El icono de una aplicación en «Abrir con…».
+const ICON: f32 = 28.0;
 const MENU_ROW: f32 = 34.0;
 /// Dos pulsaciones más juntas que esto, en el mismo sitio, son una doble.
 const DOUBLE: f64 = 0.4;
@@ -155,6 +157,9 @@ struct Choice {
     incoming: Option<Receiver<Result<open::Choices>>>,
     recommended: usize,
     programs: Vec<open::Program>,
+    /// Uno por programa cuando llegan; la lista no los espera.
+    icons: Vec<Option<TextureHandle>>,
+    drawing: Option<Receiver<Vec<Option<ColorImage>>>>,
 }
 
 pub struct Files {
@@ -415,7 +420,7 @@ impl Files {
             Action::OpenWith(path) => {
                 let file = path.clone();
                 let incoming = Some(background(&self.waker, move || open::programs(&file)));
-                self.choice = Some(Choice { path, incoming, recommended: 0, programs: vec![] });
+                self.choice = Some(Choice { path, incoming, recommended: 0, programs: vec![], icons: vec![], drawing: None });
             }
             Action::BackTo(dir) => {
                 let place = self.tab().history.now().back_to(&dir);
@@ -664,7 +669,13 @@ impl Files {
         {
             choice.incoming = None;
             match result {
-                Ok((recommended, programs)) => (choice.recommended, choice.programs) = (recommended, programs),
+                Ok((recommended, programs)) => {
+                    let side = (ICON * self.waker.0.get().map_or(1.0, |c| c.pixels_per_point())).round() as u32;
+                    let list = programs.clone();
+                    let draw = move || icons::load(&list, &open::data_dirs(), side);
+                    choice.drawing = Some(background(&self.waker, draw));
+                    (choice.recommended, choice.programs) = (recommended, programs);
+                }
                 Err(e) => {
                     self.notice = Some(format!("{e:#}"));
                     self.choice = None;
@@ -724,7 +735,7 @@ impl App for Files {
         }
         let thumbs = self.thumbs.end();
         let loading = self.preview.as_ref().is_some_and(|p| matches!(p.content, Content::Loading));
-        let choosing = self.choice.as_ref().is_some_and(|c| c.incoming.is_some());
+        let choosing = self.choice.as_ref().is_some_and(|c| c.incoming.is_some() || c.drawing.is_some());
         let working = self.jobs.is_moving();
         if working {
             // Las tareas no avisan: se les pregunta mientras duran.
@@ -1273,7 +1284,12 @@ impl Files {
     }
 
     fn show_choice(&mut self, ui: &Ui, full: Rect, pal: &Palette) {
-        let Some(choice) = &self.choice else { return };
+        let Some(choice) = &mut self.choice else { return };
+        if let Some(images) = choice.drawing.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            choice.drawing = None;
+            let load = |image| ui.ctx().load_texture("aplicación", image, egui::TextureOptions::LINEAR);
+            choice.icons = images.into_iter().map(|image| image.map(load)).collect();
+        }
         let mut chosen = None;
         let title = choice.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let out = modal(ui, full, "abrir con", vec2(460.0, 560.0), pal, |ui, rect| {
@@ -1297,11 +1313,23 @@ impl Files {
                         ui.label(RichText::new(heading).size(13.0).color(pal.muted));
                         ui.add_space(4.0);
                     }
-                    let (row, r) = ui.allocate_exact_size(vec2(rect.width() - 14.0, 40.0), Sense::CLICK);
+                    let (row, r) = ui.allocate_exact_size(vec2(rect.width() - 14.0, 44.0), Sense::CLICK);
                     if r.hovered() {
                         ui.painter().rect_filled(row, 8.0, pal.hover);
                     }
-                    label(ui.painter(), row.shrink2(vec2(12.0, 0.0)), &program.name, 14.5, pal.text, Align::Min);
+                    let at = pos2(row.left() + 12.0 + ICON / 2.0, row.center().y);
+                    let at = view::snap(ui, Rect::from_center_size(at, vec2(ICON, ICON)));
+                    match choice.icons.get(i) {
+                        Some(Some(icon)) => {
+                            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                            ui.painter().image(icon.id(), at, uv, Color32::WHITE);
+                        }
+                        // Ya se sabe que no tiene: uno cualquiera de programa.
+                        Some(None) => look::paint_kind(ui.painter(), at.shrink(2.0), Kind::Program, pal.accent),
+                        None => {}
+                    }
+                    let name = row.with_min_x(at.right() + 12.0).with_max_x(row.right() - 12.0);
+                    label(ui.painter(), name, &program.name, 14.5, pal.text, Align::Min);
                     if r.clicked() {
                         chosen = Some(program.clone());
                     }

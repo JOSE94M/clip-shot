@@ -246,6 +246,11 @@ pub fn fit(path: &Path, max: [u32; 2]) -> Result<ColorImage> {
     Ok(color_image(decode(path, max)?.0))
 }
 
+/// Un icono de `side`×`side`.
+pub fn icon(path: &Path, side: u32) -> Result<ColorImage> {
+    Ok(cover(decode(path, [1024, 1024])?.0, side, side))
+}
+
 fn color_image(image: DynamicImage) -> ColorImage {
     let size = [image.width() as usize, image.height() as usize];
     if image.color().has_alpha() {

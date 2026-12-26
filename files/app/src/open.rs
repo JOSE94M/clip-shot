@@ -18,6 +18,8 @@ use std::{
 pub struct Program {
     id: String,
     pub name: String,
+    /// Nombre o ruta de su icono; vacío si no lo dice.
+    pub icon: String,
     exec: String,
     terminal: bool,
     file: PathBuf,
@@ -64,7 +66,7 @@ impl Program {
         let short = lang.split('_').next().unwrap_or_default();
         let name = [lang, short].iter().find_map(|l| get(&format!("Name[{l}]"))).or_else(|| get("Name"))?;
         let exec = unescape(get("Exec")?);
-        Some(Self { id: id.into(), name: unescape(name), exec, terminal: on("Terminal"), file })
+        Some(Self { id: id.into(), name: unescape(name), icon: get("Icon").map(unescape).unwrap_or_default(), exec, terminal: on("Terminal"), file })
     }
 
     /// La orden completa para abrir `path`.
@@ -131,6 +133,18 @@ impl Program {
     }
 }
 
+fn dirs(name: &str, usual: &str) -> Vec<PathBuf> {
+    let value = std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| usual.into());
+    value.split(':').map(PathBuf::from).filter(|p| p.is_absolute()).collect()
+}
+
+/// Donde se instalan las aplicaciones y sus iconos, de más a menos importante.
+pub fn data_dirs() -> Vec<PathBuf> {
+    let mut data = vec![xdg("XDG_DATA_HOME", ".local/share")];
+    data.extend(dirs("XDG_DATA_DIRS", "/usr/local/share:/usr/share"));
+    data
+}
+
 /// Lo que el sistema sabe de tipos y aplicaciones.
 struct System {
     /// Carpetas con `mimeapps.list`, de más a menos importante.
@@ -151,16 +165,10 @@ struct Associations {
 
 impl System {
     fn load() -> Self {
-        let split = |name: &str, usual: &str| -> Vec<PathBuf> {
-            let value = std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| usual.into());
-            value.split(':').map(PathBuf::from).filter(|p| p.is_absolute()).collect()
-        };
         let mut config = vec![xdg("XDG_CONFIG_HOME", ".config")];
-        config.extend(split("XDG_CONFIG_DIRS", "/etc/xdg"));
-        let mut data = vec![xdg("XDG_DATA_HOME", ".local/share")];
-        data.extend(split("XDG_DATA_DIRS", "/usr/local/share:/usr/share"));
+        config.extend(dirs("XDG_CONFIG_DIRS", "/etc/xdg"));
         let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_lowercase();
-        Self::from(&config, &data, &desktops)
+        Self::from(&config, &data_dirs(), &desktops)
     }
 
     fn from(config: &[PathBuf], data: &[PathBuf], desktops: &str) -> Self {
@@ -328,7 +336,7 @@ pub fn is_text(start: &[u8]) -> bool {
 }
 
 /// Pares clave y valor de una sección de un archivo `.ini` como los `.desktop`.
-fn section<'a>(text: &'a str, name: &str) -> Vec<(&'a str, &'a str)> {
+pub fn section<'a>(text: &'a str, name: &str) -> Vec<(&'a str, &'a str)> {
     text.lines()
         .map(str::trim)
         .skip_while(|l| l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) != Some(name))
@@ -400,7 +408,7 @@ mod tests {
     use super::*;
 
     fn program(exec: &str) -> Program {
-        Program { id: "x.desktop".into(), name: "Mi app".into(), exec: exec.into(), terminal: false, file: "/x.desktop".into() }
+        Program { id: "x.desktop".into(), name: "Mi app".into(), icon: String::new(), exec: exec.into(), terminal: false, file: "/x.desktop".into() }
     }
 
     #[test]

@@ -436,7 +436,7 @@ pub fn icon_button(ui: &Ui, center: Pos2, icon: look::Icon, id: &str, pal: &Pale
     r
 }
 
-fn snap(ui: &Ui, rect: Rect) -> Rect {
+pub fn snap(ui: &Ui, rect: Rect) -> Rect {
     let k = ui.pixels_per_point();
     let round = |p: Pos2| pos2((p.x * k).round() / k, (p.y * k).round() / k);
     Rect::from_min_max(round(rect.min), round(rect.max))
