@@ -13,6 +13,7 @@ use std::{
     thread,
 };
 
+use regex::bytes::RegexBuilder;
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat};
 use word::{Query, fold};
 
@@ -171,22 +172,26 @@ impl Index {
         &self.text[start..self.entries[id].text_end]
     }
 
+    /// El nombre tal como está en el disco.
+    fn original(&self, id: usize) -> &[u8] {
+        let start = if id == 0 {
+            0
+        } else {
+            self.entries[id - 1].original_end
+        };
+        let end = self.entries[id].original_end;
+        if start == end {
+            self.text(id).as_bytes()
+        } else {
+            &self.originals[start..end]
+        }
+    }
+
     fn path(&self, mut id: usize) -> PathBuf {
         let mut parts = Vec::new();
         while id != ROOT {
-            let entry = &self.entries[id];
-            let start = if id == 0 {
-                0
-            } else {
-                self.entries[id - 1].original_end
-            };
-            let bytes = if start == entry.original_end {
-                self.text(id).as_bytes()
-            } else {
-                &self.originals[start..entry.original_end]
-            };
-            parts.push(OsStr::from_bytes(bytes));
-            id = entry.parent;
+            parts.push(OsStr::from_bytes(self.original(id)));
+            id = self.entries[id].parent;
         }
         let mut path = self.root.clone();
         path.extend(parts.into_iter().rev());
@@ -207,26 +212,73 @@ impl Index {
     pub fn find(&self, query: &str, limit: usize) -> Found {
         let mut folded = String::new();
         fold(query, &mut folded);
-        let query = Query::new(&folded);
-        if query.is_empty() || self.entries.is_empty() {
+        if folded.trim().is_empty() {
             return Found::default();
         }
+        self.find_only(query, |_, _| true, limit)
+    }
 
+    /// Como `find`, solo entre lo que acepte `keep`, que recibe el nombre en
+    /// minúsculas y sin acentos y si es una carpeta. Sin palabras, sale todo
+    /// lo aceptado, en el orden del disco.
+    pub fn find_only(
+        &self,
+        query: &str,
+        keep: impl Fn(&str, bool) -> bool + Sync,
+        limit: usize,
+    ) -> Found {
+        let mut folded = String::new();
+        fold(query, &mut folded);
+        let query = Query::new(&folded);
+        self.collect(limit, |id| {
+            if !query.possible(self.entries[id].letters) {
+                return None;
+            }
+            let name = self.text(id);
+            let (typos, inside) = query.score(name)?;
+            let length = if query.is_empty() { 0 } else { name.chars().count() };
+            keep(name, self.entries[id].is_dir).then_some((typos, inside, length))
+        })
+    }
+
+    /// Los nombres que cumplen una expresión regular, sin distinguir mayúsculas
+    /// (salvo con `(?-i)`). El tiempo es proporcional a lo que se lee, sea cual
+    /// sea la expresión.
+    pub fn find_regex(
+        &self,
+        pattern: &str,
+        keep: impl Fn(&str, bool) -> bool + Sync,
+        limit: usize,
+    ) -> Result<Found, regex::Error> {
+        let regex = RegexBuilder::new(pattern).case_insensitive(true).build()?;
+        Ok(self.collect(limit, |id| {
+            let name = self.original(id);
+            let at = regex.find(name)?.start();
+            keep(self.text(id), self.entries[id].is_dir).then_some((
+                0,
+                usize::from(at > 0),
+                name.len(),
+            ))
+        }))
+    }
+
+    /// Los `limit` con menos puntos (erratas, dentro de palabra, longitud).
+    fn collect(
+        &self,
+        limit: usize,
+        score: impl Fn(usize) -> Option<(u32, usize, usize)> + Sync,
+    ) -> Found {
         // Cada hilo conserva como mucho los mejores «limit» candidatos.
         // Las rutas completas solo se construyen para los resultados finales.
         let search = |range: std::ops::Range<usize>| {
             let mut best = BinaryHeap::new();
             let mut total = 0;
             for id in range {
-                if !query.possible(self.entries[id].letters) {
-                    continue;
-                }
-                let name = self.text(id);
-                let Some((typos, inside)) = query.score(name) else {
+                let Some((typos, inside, length)) = score(id) else {
                     continue;
                 };
                 total += 1;
-                let key = (typos, inside, name.chars().count(), id);
+                let key = (typos, inside, length, id);
                 if best.len() < limit {
                     best.push(key);
                 } else if let Some(mut worst) = best.peek_mut()
@@ -329,6 +381,40 @@ mod tests {
         assert_eq!(index.stats().0, 3);
     }
 
+    #[test]
+    fn filtra_y_entiende_expresiones() {
+        let root = tempdir().unwrap();
+        std::fs::create_dir(root.path().join("Fotos.jpg")).unwrap();
+        for name in ["Camión 2024.JPG", "camion.txt", "IMG_12.jpg", "img_7.png"] {
+            std::fs::write(root.path().join(name), "").unwrap();
+        }
+        let index = Index::build(root.path(), &Options::default(), &AtomicBool::new(false)).unwrap();
+        let names = |found: Found| {
+            let name = |h: Hit| h.path.file_name().unwrap().to_str().unwrap().to_string();
+            let mut names: Vec<_> = found.hits.into_iter().map(name).collect();
+            names.sort();
+            assert_eq!(names.len(), found.total);
+            names
+        };
+        let photo = |name: &str, is_dir: bool| !is_dir && (name.ends_with(".jpg") || name.ends_with(".png"));
+        assert_eq!(names(index.find_only("camion", photo, 9)), ["Camión 2024.JPG"]);
+        assert_eq!(names(index.find_only(" ", photo, 9)), ["Camión 2024.JPG", "IMG_12.jpg", "img_7.png"]);
+        assert_eq!(names(index.find_only("", |_, is_dir| is_dir, 9)), ["Fotos.jpg"]);
+        assert!(index.find("", 9).hits.is_empty());
+        let regex = |pattern: &str| names(index.find_regex(pattern, |_, _| true, 9).unwrap());
+        assert_eq!(regex(r"^img_\d+\.(jpg|png)$"), ["IMG_12.jpg", "img_7.png"]);
+        assert_eq!(regex(r"(?-i)^img"), ["img_7.png"]);
+        // Mira el nombre de verdad, con sus acentos.
+        assert_eq!(regex("CAMIÓN"), ["Camión 2024.JPG"]);
+        assert_eq!(regex(r"^\w+ \d{4}"), ["Camión 2024.JPG"]);
+        assert_eq!(names(index.find_regex("jpg$", photo, 9).unwrap()), ["Camión 2024.JPG", "IMG_12.jpg"]);
+        assert!(index.find_regex("(sin cerrar", |_, _| true, 9).is_err());
+        assert!(matches!(
+            index.find_regex(r"(\w{999}){99}", |_, _| true, 9),
+            Err(regex::Error::CompiledTooBig(_))
+        ));
+    }
+
     /// Todo el equipo: `cargo test --release -p files-index -- --ignored --nocapture medir_todo`
     #[test]
     #[ignore]
@@ -342,6 +428,14 @@ mod tests {
             let index = Index::build(Path::new("/"), &options, &AtomicBool::new(false)).unwrap();
             let (names, bytes) = index.stats();
             print!("ocultos {hidden}: {names} nombres, {:.0} MB, {:.2?}; ", bytes as f64 / 1e6, start.elapsed());
+            let start = std::time::Instant::now();
+            let photos = |name: &str, _| name.ends_with(".jpg");
+            print!("fotos: {} en {:.0?}; ", index.find_only("", photos, 300).total, start.elapsed());
+            for query in [r"^factura.*\.pdf$", r"\d{4}-\d{2}", r"(a+)+$", "."] {
+                let start = std::time::Instant::now();
+                let found = index.find_regex(query, |_, _| true, 300).unwrap();
+                print!("/{query}/ {} en {:.0?}; ", found.total, start.elapsed());
+            }
             for query in ["factra", "a"] {
                 let start = std::time::Instant::now();
                 let found = index.find(query, 300);

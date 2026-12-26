@@ -10,6 +10,7 @@ chrono.workspace = true
 files-index.workspace = true
 files-ops.workspace = true
 image.workspace = true
+regex.workspace = true
 rustix.workspace = true
 serde.workspace = true
 toml.workspace = true

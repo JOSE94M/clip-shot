@@ -39,17 +39,17 @@ impl Kind {
     pub fn of(name: &str) -> Self {
         let ext = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
         match ext.as_str() {
-            "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "svg" | "heic" | "avif" | "jxl" | "tif" | "tiff" => Self::Photo,
-            "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "mpg" | "ogv" => Self::Video,
+            "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "svg" | "heic" | "avif" | "jxl" | "tif" | "tiff" | "heif" => Self::Photo,
+            "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "mpg" | "mpeg" | "ogv" | "wmv" | "flv" | "3gp" => Self::Video,
             "pdf" => Self::Pdf,
-            "odt" | "doc" | "docx" | "rtf" | "epub" | "odp" | "ppt" | "pptx" => Self::Document,
+            "odt" | "doc" | "docx" | "rtf" | "epub" | "mobi" | "odp" | "ppt" | "pptx" => Self::Document,
             "txt" | "md" | "log" | "srt" => Self::Text,
             "ods" | "xls" | "xlsx" | "csv" => Self::Sheet,
             "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "html" | "css" | "sh" | "toml" | "json" | "yaml" | "yml" | "xml"
-            | "c" | "h" | "cpp" | "go" | "kt" | "java" | "sql" | "lua" | "php" | "rb" => Self::Code,
-            "zip" | "gz" | "xz" | "zst" | "bz2" | "7z" | "rar" | "tar" | "tgz" => Self::Archive,
+            | "c" | "h" | "cpp" | "go" | "kt" | "java" | "sql" | "lua" | "php" | "rb" | "cs" | "kts" | "swift" | "scss" | "vue" | "ipynb" => Self::Code,
+            "zip" | "gz" | "xz" | "zst" | "bz2" | "7z" | "rar" | "tar" | "tgz" | "txz" => Self::Archive,
             "deb" | "rpm" | "appimage" | "apk" | "iso" | "flatpak" | "flatpakref" | "exe" | "msi" => Self::Program,
-            "ogg" | "mp3" | "flac" | "opus" | "wav" | "m4a" | "aac" | "oga" => Self::Music,
+            "ogg" | "mp3" | "flac" | "opus" | "wav" | "m4a" | "aac" | "oga" | "wma" => Self::Music,
             _ => Self::Other,
         }
     }

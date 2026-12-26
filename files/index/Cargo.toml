@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 nucleo-matcher.workspace = true
+regex.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]

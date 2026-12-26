@@ -363,7 +363,7 @@ fn buscar_encuentra_parecidos_y_lleva_a_ellos() {
     s.key(NONE, Key::Delete);
     assert_eq!(s.trashed(), (0, 0));
     // Tras pulsar un resultado, las teclas ya son de los archivos.
-    s.click(pos2(600.0, FIRST.y));
+    s.click(pos2(600.0, FIRST.y + 38.0));
     s.key(NONE, Key::Delete);
     assert_eq!((s.trashed(), s.app.tab().active().len()), ((1, 1), 0));
     s.key(CTRL, Key::Z);
@@ -381,6 +381,58 @@ fn buscar_encuentra_parecidos_y_lleva_a_ellos() {
     s.write("d");
     s.key(NONE, Key::Enter);
     s.expect("a/b/c/d", "-");
+}
+
+#[test]
+fn buscar_por_tipo_y_con_expresiones() {
+    let mut s = Screen::new("buscar-tipo");
+    for name in ["a/IMG_1.jpg", "a/b/img_22.PNG", "a/b/imagen.txt", "a/b/c/tema.mp3", "a/lista.pdf"] {
+        fs::write(s.root.join(name), "x").unwrap();
+    }
+    let found = |s: &mut Screen| {
+        let mut names: Vec<_> = s.app.tab().active().entries.iter().map(|e| e.name.clone()).collect();
+        names.sort();
+        names.join(" ")
+    };
+    // Los botones están bajo el campo, en el orden de `FILTERS`.
+    let filter = |s: &mut Screen, name: &str| {
+        let i = FILTERS.iter().position(|(n, _)| *n == name).unwrap();
+        let at = s.ctx.read_response(egui::Id::unique(("tipo", i))).unwrap().rect.center();
+        s.click(at);
+        s.settle();
+    };
+    s.key(CTRL, Key::F);
+    // Sin escribir nada, todo lo de ese tipo.
+    filter(&mut s, "Imágenes");
+    assert_eq!(found(&mut s), "IMG_1.jpg img_22.PNG");
+    // Se puede seguir escribiendo sin volver al campo.
+    s.write("22");
+    assert_eq!(found(&mut s), "img_22.PNG");
+    filter(&mut s, "Música");
+    assert_eq!(found(&mut s), "");
+    s.key(CTRL | Modifiers::COMMAND, Key::A);
+    s.write("tmea");
+    assert_eq!(found(&mut s), "tema.mp3");
+    // Pulsar el mismo lo quita.
+    filter(&mut s, "Música");
+    s.key(CTRL | Modifiers::COMMAND, Key::A);
+    s.key(Modifiers::ALT, Key::R);
+    s.write(r"^img_\d+\.");
+    assert_eq!(found(&mut s), "IMG_1.jpg img_22.PNG");
+    s.write("(");
+    assert_eq!(found(&mut s), "");
+    assert_eq!(s.app.tab().active().empty, "La expresión está a medias o mal escrita.");
+    s.write("jpg)$");
+    assert_eq!(found(&mut s), "IMG_1.jpg");
+    // Sin el modo, es texto normal.
+    s.key(Modifiers::ALT, Key::R);
+    assert_eq!(found(&mut s), "");
+    s.key(CTRL | Modifiers::COMMAND, Key::A);
+    s.key(NONE, Key::Backspace);
+    filter(&mut s, "Documentos");
+    assert_eq!(found(&mut s), "imagen.txt lista.pdf nota.txt");
+    filter(&mut s, "Carpetas");
+    assert_eq!(found(&mut s), "a b c d");
 }
 
 /// Lee todos los discos: `--ignored buscar_en_todo`.
@@ -419,7 +471,7 @@ fn buscar_en_todo_el_equipo_y_volver() {
     ready(&mut s);
     let root = s.root.clone();
     let search = s.app.tab().search.as_ref().unwrap();
-    assert_eq!((search.whole, search.text.as_str(), search.pane.len()), (false, "passwd", 0));
+    assert_eq!((search.whole, search.query.text.as_str(), search.pane.len()), (false, "passwd", 0));
     assert_eq!(search.pane.dir, root.canonicalize().unwrap());
 }
 
@@ -495,9 +547,18 @@ fn capturas_de_operaciones() {
     s.key(CTRL, Key::F);
     s.write("txt");
     save(&mut s, "buscar");
+    s.app.apply(Action::SearchFilter(5), 0.0);
+    s.app.apply(Action::SearchRegex, 0.0);
+    s.key(CTRL | Modifiers::COMMAND, Key::A);
+    s.write(r"^\d\.txt$");
+    save(&mut s, "buscar-filtro");
     s.key(NONE, Key::Escape);
     let (w, h) = s.app.min_size().unwrap();
     s.size = vec2(w as f32, h as f32);
+    s.key(CTRL, Key::F);
+    s.write("txt");
+    save(&mut s, "estrecha-buscar");
+    s.key(NONE, Key::Escape);
     s.app.jobs.list.clear();
     let paths = [1, 3].map(|i| s.root.join(format!("{i}.txt"))).to_vec();
     s.app.paste(s.root.join("a"), paths, false);

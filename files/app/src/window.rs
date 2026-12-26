@@ -13,7 +13,7 @@ use crate::{
     place::{History, Place},
     places::{self, Location},
     preview::{Content, Preview},
-    search::Search,
+    search::{FILTERS, Query, Search},
     settings::{Config, Outcome, Settings},
     thumbs::Thumbs,
     net::{self, Share},
@@ -97,6 +97,10 @@ pub enum Action {
     Search,
     /// Pasa de buscar aquí a buscar en todo el equipo, o al revés.
     SearchWhole,
+    /// Busca con una expresión regular, o deja de hacerlo.
+    SearchRegex,
+    /// Solo este tipo; el que ya estaba puesto se quita.
+    SearchFilter(usize),
     CloseSearch,
     /// Ir a donde está y dejarlo elegido.
     Reveal(PathBuf),
@@ -512,19 +516,30 @@ impl Files {
                 let tab = self.tab();
                 match &mut tab.search {
                     Some(search) => search.focus = true,
-                    None => tab.search = Some(Search::new(tab.active().dir.clone(), false, hidden, &waker)),
+                    None => tab.search = Some(Search::new(tab.active().dir.clone(), false, hidden, &waker, Query::default())),
                 }
             }
             Action::SearchWhole => {
                 let (hidden, waker) = (self.order.hidden, self.waker.clone());
                 let tab = self.tab();
-                let (from, whole, text) = match tab.search.take() {
-                    Some(old) => (old.from.clone(), !old.whole, old.text.clone()),
-                    None => (tab.active().dir.clone(), true, String::new()),
+                let (from, whole, query) = match tab.search.take() {
+                    Some(old) => (old.from.clone(), !old.whole, old.query.clone()),
+                    None => (tab.active().dir.clone(), true, Query::default()),
                 };
-                let mut search = Search::new(from, whole, hidden, &waker);
-                search.text = text;
-                tab.search = Some(search);
+                tab.search = Some(Search::new(from, whole, hidden, &waker, query));
+            }
+            Action::SearchRegex => {
+                if let Some(search) = &mut self.tab().search {
+                    search.query.regex = !search.query.regex;
+                    // Se sigue escribiendo donde se estaba.
+                    search.focus = true;
+                }
+            }
+            Action::SearchFilter(i) => {
+                if let Some(search) = &mut self.tab().search {
+                    search.query.filter = (search.query.filter != Some(i)).then_some(i);
+                    search.focus = true;
+                }
             }
             Action::CloseSearch => self.tab().search = None,
             Action::Reveal(path) => {
@@ -1043,7 +1058,8 @@ impl Files {
         let (head, body) = split(main);
         match &mut tab.search {
             Some(search) => {
-                view.body(ui, body, &mut search.pane);
+                let below = search_filters(ui, body, search.query.filter, pal, view.actions);
+                view.body(ui, body.with_min_y(below), &mut search.pane);
                 search_field(ui, head, search, pal, view.actions);
             }
             None => {
@@ -1335,6 +1351,9 @@ impl Files {
         }
         if self.preview.is_none() && hit(ctrl | Modifiers::SHIFT, Key::F) {
             return actions.push(Action::SearchWhole);
+        }
+        if self.preview.is_none() && self.tab().search.is_some() && hit(alt, Key::R) {
+            return actions.push(Action::SearchRegex);
         }
         // Mientras se escribe lo que se busca, solo se recorren los resultados.
         let writing = self.tab().search.is_some() && ui.ctx().text_edit_focused();
@@ -1757,11 +1776,21 @@ fn search_field(ui: &mut Ui, head: Rect, search: &mut Search, pal: &Palette, act
         actions.push(Action::SearchWhole);
     }
     label(ui.painter(), count, &status, 13.0, pal.muted, Align::Max);
+    let regex = Rect::from_min_max(pos2(chip.left() - 42.0, chip.top()), pos2(chip.left() - 4.0, chip.bottom()));
+    let r = ui.interact(regex, Id::unique("expresión regular"), Sense::CLICK);
+    if search.query.regex || r.hovered() {
+        ui.painter().rect_filled(regex, 9.0, pal.hover);
+    }
+    let ink = if search.query.regex { pal.accent } else { pal.muted };
+    ui.painter().text(regex.center(), Align2::CENTER_CENTER, ".*", FontId::monospace(15.0), ink);
+    if r.on_hover_text("Expresión regular (Alt+R)").clicked() {
+        actions.push(Action::SearchRegex);
+    }
     let icon = Rect::from_center_size(pos2(head.left() + PAD + 9.0, head.center().y), vec2(18.0, 18.0));
     look::paint(ui.painter(), icon, look::FIND, pal.accent);
-    let rect = Rect::from_min_max(pos2(icon.right() + 8.0, head.top() + 8.0), pos2(chip.left() - 8.0, head.bottom() - 8.0));
+    let rect = Rect::from_min_max(pos2(icon.right() + 8.0, head.top() + 8.0), pos2(regex.left() - 8.0, head.bottom() - 8.0));
     let hint = if search.whole { "Buscar en todo el equipo".into() } else { format!("Buscar en «{}»", title(&search.pane.dir)) };
-    let edit = egui::TextEdit::singleline(&mut search.text).id(Id::unique("buscar texto")).hint_text(hint);
+    let edit = egui::TextEdit::singleline(&mut search.query.text).id(Id::unique("buscar texto")).hint_text(hint);
     let r = ui.put(rect, edit.font(FontId::proportional(14.5)).margin(vec2(10.0, 7.0)));
     if std::mem::take(&mut search.focus) {
         r.request_focus();
@@ -1769,6 +1798,32 @@ fn search_field(ui: &mut Ui, head: Rect, search: &mut Search, pal: &Palette, act
     if r.changed() {
         ui.ctx().request_repaint();
     }
+}
+
+/// Los tipos que se pueden elegir, en las filas que hagan falta. Devuelve
+/// dónde acaban.
+fn search_filters(ui: &Ui, area: Rect, on: Option<usize>, pal: &Palette, actions: &mut Vec<Action>) -> f32 {
+    const HEIGHT: f32 = 28.0;
+    let p = ui.painter();
+    let mut at = pos2(area.left() + PAD, area.top() + 2.0);
+    for (i, (name, _)) in FILTERS.iter().enumerate() {
+        let on = on == Some(i);
+        let ink = if on { pal.on_accent } else { pal.text };
+        let galley = p.layout_no_wrap((*name).into(), FontId::proportional(13.0), ink);
+        let size = vec2(galley.size().x + 22.0, HEIGHT);
+        if at.x + size.x > area.right() - PAD && at.x > area.left() + PAD {
+            at = pos2(area.left() + PAD, at.y + HEIGHT + 6.0);
+        }
+        let rect = Rect::from_min_size(at, size);
+        let r = ui.interact(rect, Id::unique(("tipo", i)), Sense::CLICK);
+        p.rect_filled(rect, 14.0, if on { pal.accent } else if r.hovered() { pal.hover } else { pal.card });
+        p.galley(rect.center() - galley.size() / 2.0, galley, ink);
+        if r.clicked() {
+            actions.push(Action::SearchFilter(i));
+        }
+        at.x += size.x + 6.0;
+    }
+    at.y + HEIGHT + 8.0
 }
 
 fn title(dir: &Path) -> String {
