@@ -737,3 +737,41 @@ fn arrastrando_al_borde_la_lista_avanza_y_se_para() {
         assert_eq!(s.app.landing.as_deref(), Some(said));
     }
 }
+
+#[test]
+fn extraer_deja_elegido_lo_extraido() {
+    let mut s = Screen::with_files("extraer");
+    fs::write(s.root.join("a/x"), "x").unwrap();
+    let run = |args: &[&str]| assert!(std::process::Command::new("7z").args(args).current_dir(&s.root).status().unwrap().success());
+    run(&["a", "-bso0", "dos.zip", "a", "1.txt"]);
+    run(&["a", "-bso0", "uno.7z", "a"]);
+    s.key(CTRL, Key::R);
+    let item = |s: &Screen, name: &str| Item { path: s.root.join(name), kind: Kind::Archive, side: false };
+    let has = |s: &mut Screen, name: &str| {
+        let item = item(s, name);
+        s.app.options(Some(item)).iter().any(|(name, ..)| *name == "Extraer aquí")
+    };
+    s.pick("1.txt");
+    assert!(!has(&mut s, "1.txt"));
+    s.pick("dos.zip");
+    assert!(has(&mut s, "dos.zip"));
+    s.app.apply(Action::Extract, 0.0);
+    s.settle();
+    assert_eq!(s.notice(), "Extraído en «dos».");
+    assert_eq!(s.chosen(), ["dos"]);
+    // Dentro de una carpeta que ya existe no se mezcla.
+    s.pick("uno.7z");
+    s.app.apply(Action::Extract, 0.0);
+    assert!(!s.app.close(), "no se cierra a medias");
+    s.key(NONE, Key::Escape);
+    s.settle();
+    assert_eq!(s.chosen(), ["a (2)"]);
+    assert_eq!(fs::read_to_string(s.root.join("a (2)/x")).unwrap(), "x");
+    // Un fallo se dice y no deja nada.
+    fs::write(s.root.join("roto.zip"), "nada").unwrap();
+    s.key(CTRL, Key::R);
+    s.pick("roto.zip");
+    s.app.apply(Action::Extract, 0.0);
+    s.settle();
+    assert!(s.notice().contains("dañado"), "{}", s.notice());
+}

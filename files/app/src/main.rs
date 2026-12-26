@@ -1,7 +1,8 @@
-//! files-rs: ver y abrir carpetas. No modifica ningún archivo del usuario.
+//! files-rs: el gestor de archivos. Copiar, mover y borrar lo hace `files-ops`.
 
 #![forbid(unsafe_code)]
 
+mod extract;
 mod folder;
 mod icons;
 mod jobs;
@@ -28,7 +29,7 @@ use std::{
 };
 use ui_kit::{Placement, egui::Context};
 
-const HELP: &str = "files-rs: ver y abrir carpetas
+const HELP: &str = "files-rs: gestor de archivos
 
 Uso: files-rs [carpeta o archivo]
 

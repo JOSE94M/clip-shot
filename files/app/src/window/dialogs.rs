@@ -302,7 +302,7 @@ impl Files {
                 pressed.is_none() && !outside && !enter
             }
             Dialog::Closing { leaving } => {
-                if self.jobs.running().next().is_none() {
+                if self.jobs.running().next().is_none() && self.extracting.is_empty() {
                     // Acabó solo mientras se decidía: solo se cierra si se pidió parar.
                     self.done = *leaving;
                     return false;
@@ -311,8 +311,9 @@ impl Files {
                 modal(ui, full, "cerrar", vec2(520.0, 216.0), pal, |ui, rect| {
                     ui.heading(if *leaving { "Parando…" } else { "Todavía hay algo en marcha" });
                     ui.add_space(10.0);
-                    for job in self.jobs.running().take(2) {
-                        ui.add(egui::Label::new(job.title()).truncate());
+                    let titles = self.jobs.running().map(Job::title).chain(self.extracting.iter().map(Extraction::title));
+                    for title in titles.take(2) {
+                        ui.add(egui::Label::new(title).truncate());
                     }
                     ui.label(RichText::new("Si lo paras, lo que ya está hecho se queda y no queda nada a medias.").color(pal.muted));
                     if !*leaving {
@@ -322,6 +323,7 @@ impl Files {
                 if pressed == Some(0) {
                     *leaving = true;
                     self.jobs.list.iter_mut().for_each(Job::cancel);
+                    self.extracting.iter().for_each(Extraction::cancel);
                     ui.ctx().request_repaint();
                 }
                 pressed != Some(1)
@@ -420,35 +422,56 @@ impl Files {
 
     /// Las tareas en marcha, en su propia franja. Devuelve el sitio que queda.
     pub(super) fn show_jobs(&mut self, ui: &Ui, area: Rect, pal: &Palette) -> Rect {
-        let shown = self.jobs.list.iter().filter(|j| j.is_shown()).count().min(3);
-        let (rest, strip) = area.split_top_bottom_at_y(area.bottom() - shown as f32 * JOB);
-        for (i, job) in self.jobs.list.iter_mut().filter(|j| j.is_shown()).take(3).enumerate() {
-            let rect = Rect::from_min_size(strip.min + vec2(0.0, i as f32 * JOB), vec2(strip.width(), JOB));
-            let p = ui.painter();
-            p.rect_filled(rect, 0.0, pal.card);
-            p.hline(rect.x_range(), rect.top(), Stroke::new(1.0, pal.border));
-            let (icon, tip) = if job.paused { (look::RESUME, "Seguir") } else { (look::PAUSE, "Pausa") };
-            let id = |what: &str| format!("{what} {i}");
-            if view::icon_button(ui, pos2(rect.right() - 66.0, rect.center().y), icon, &id("pausa"), pal, true).on_hover_text(tip).clicked() {
-                job.toggle_pause();
-                ui.ctx().request_repaint();
+        let shown = self.jobs.list.iter().filter(|j| j.is_shown()).count() + self.extracting.iter().filter(|e| e.is_shown()).count();
+        let (rest, strip) = area.split_top_bottom_at_y(area.bottom() - shown.min(3) as f32 * JOB);
+        let mut rows = (0..3).map(|i| (i, Rect::from_min_size(strip.min + vec2(0.0, i as f32 * JOB), vec2(strip.width(), JOB))));
+        for (job, (i, rect)) in self.jobs.list.iter_mut().filter(|j| j.is_shown()).zip(&mut rows) {
+            match show_job(ui, rect, i, &job.title(), job.fraction(), Some(job.paused), pal) {
+                Some(Press::Pause) => job.toggle_pause(),
+                Some(Press::Stop) => job.cancel(),
+                None => {}
             }
-            let stop = view::icon_button(ui, pos2(rect.right() - 26.0, rect.center().y), look::CLOSE, &id("parar"), pal, true);
-            if stop.on_hover_text("Parar").clicked() {
-                job.cancel();
-                ui.ctx().request_repaint();
+        }
+        for (extraction, (i, rect)) in self.extracting.iter().filter(|e| e.is_shown()).zip(&mut rows) {
+            if show_job(ui, rect, i, &extraction.title(), extraction.fraction(), None, pal).is_some() {
+                extraction.cancel();
             }
-            let inner = rect.with_min_x(rect.left() + PAD).with_max_x(rect.right() - 96.0);
-            let line = inner.with_max_y(rect.top() + 32.0).with_min_y(rect.top() + 6.0);
-            let part = job.fraction();
-            label(p, line.with_min_x(line.right() - 50.0), &format!("{} %", (part * 100.0) as u32), 13.0, pal.muted, Align::Max);
-            label(p, line.with_max_x(line.right() - 58.0), &job.title(), 13.5, pal.text, Align::Min);
-            let bar = Rect::from_min_size(pos2(inner.left(), rect.bottom() - 13.0), vec2(inner.width(), 5.0));
-            p.rect_filled(bar, 2.5, pal.hover);
-            p.rect_filled(bar.with_max_x(bar.left() + bar.width() * part), 2.5, pal.accent);
         }
         rest
     }
+}
+
+enum Press {
+    Pause,
+    Stop,
+}
+
+/// Una tarea en marcha. Sin `paused` es que no se puede parar un rato.
+fn show_job(ui: &Ui, rect: Rect, i: usize, title: &str, part: f32, paused: Option<bool>, pal: &Palette) -> Option<Press> {
+    let (p, mut press) = (ui.painter(), None);
+    p.rect_filled(rect, 0.0, pal.card);
+    p.hline(rect.x_range(), rect.top(), Stroke::new(1.0, pal.border));
+    let id = |what: &str| format!("{what} {i}");
+    if let Some(paused) = paused {
+        let (icon, tip) = if paused { (look::RESUME, "Seguir") } else { (look::PAUSE, "Pausa") };
+        let r = view::icon_button(ui, pos2(rect.right() - 66.0, rect.center().y), icon, &id("pausa"), pal, true);
+        press = r.on_hover_text(tip).clicked().then_some(Press::Pause);
+    }
+    let r = view::icon_button(ui, pos2(rect.right() - 26.0, rect.center().y), look::CLOSE, &id("parar"), pal, true);
+    if r.on_hover_text("Parar").clicked() {
+        press = Some(Press::Stop);
+    }
+    if press.is_some() {
+        ui.ctx().request_repaint();
+    }
+    let inner = rect.with_min_x(rect.left() + PAD).with_max_x(rect.right() - 96.0);
+    let line = inner.with_max_y(rect.top() + 32.0).with_min_y(rect.top() + 6.0);
+    label(p, line.with_min_x(line.right() - 50.0), &format!("{} %", (part * 100.0) as u32), 13.0, pal.muted, Align::Max);
+    label(p, line.with_max_x(line.right() - 58.0), title, 13.5, pal.text, Align::Min);
+    let bar = Rect::from_min_size(pos2(inner.left(), rect.bottom() - 13.0), vec2(inner.width(), 5.0));
+    p.rect_filled(bar, 2.5, pal.hover);
+    p.rect_filled(bar.with_max_x(bar.left() + bar.width() * part), 2.5, pal.accent);
+    press
 }
 
 /// Botones abajo a la derecha; los que llevan color, rellenos. Devuelve el pulsado.

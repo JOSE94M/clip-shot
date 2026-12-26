@@ -5,6 +5,7 @@ mod drops;
 
 use crate::{
     Waker, background,
+    extract::{self, Extraction},
     folder::{By, Kind, fold},
     jobs::{self, Jobs, What, items},
     icons, look, open,
@@ -26,6 +27,7 @@ use files_ops::Operation;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, mpsc::Receiver},
+    time::{Duration, Instant},
 };
 use ui_kit::{
     App, Clipboard, Palette,
@@ -84,6 +86,8 @@ pub enum Action {
     EmptyTrash,
     Undo,
     Properties,
+    /// Descomprimir lo elegido donde está.
+    Extract,
     Search,
     /// Pasa de buscar aquí a buscar en todo el equipo, o al revés.
     SearchWhole,
@@ -185,6 +189,7 @@ pub struct Files {
     menu: Option<(Option<Item>, Pos2)>,
     dialog: Option<Dialog>,
     jobs: Jobs,
+    extracting: Vec<Extraction>,
     /// «Hacer lo mismo con todos», en la pregunta que hay a la vista.
     same_for_all: bool,
     clipboard: Clipboard,
@@ -228,6 +233,7 @@ impl Files {
             menu: None,
             dialog: None,
             jobs: Jobs::new(trash),
+            extracting: vec![],
             same_for_all: false,
             clipboard: Clipboard::accepting(&jobs::LISTS[1..]),
             paste_to: None,
@@ -411,6 +417,11 @@ impl Files {
                     paths.push(self.tab().active().dir.clone());
                 }
                 self.dialog = Some(Dialog::properties(paths, &self.waker));
+            }
+            Action::Extract => {
+                let paths = self.selection().into_iter().filter(|p| extract::can(p)).collect::<Vec<_>>();
+                let waker = &self.waker;
+                self.extracting.extend(paths.into_iter().map(|p| Extraction::start(p, waker)));
             }
             Action::Search => {
                 let (hidden, waker) = (self.order.hidden, self.waker.clone());
@@ -634,12 +645,12 @@ impl Files {
         self.trash_watch = self.watcher.add(&self.jobs.trash.join("files"));
     }
 
-    fn finish(&mut self, job: jobs::Job) {
-        // En una tarea larga ya se estará a otra cosa: no se toca lo elegido.
-        let choose = !matches!(job.what, What::Trash | What::Delete) && job.is_recent();
+    /// Deja elegido lo que acaba de aparecer en las carpetas a la vista. En una
+    /// tarea larga ya se estará a otra cosa: entonces no se toca lo elegido.
+    fn welcome(&mut self, made: &[PathBuf], choose: bool) {
         for pane in self.tabs.iter_mut().flat_map(Tab::panes) {
             let Ok(real) = pane.dir.canonicalize() else { continue };
-            let here = job.made.iter().filter(|p| p.parent() == Some(&real)).filter_map(|p| Some(pane.dir.join(p.file_name()?)));
+            let here = made.iter().filter(|p| p.parent() == Some(&real)).filter_map(|p| Some(pane.dir.join(p.file_name()?)));
             let here: Vec<_> = here.collect();
             if !here.is_empty() {
                 pane.expect(if choose { here } else { vec![] });
@@ -648,6 +659,10 @@ impl Files {
         for search in self.tabs.iter_mut().filter_map(|t| t.search.as_mut()) {
             search.ask();
         }
+    }
+
+    fn finish(&mut self, job: jobs::Job) {
+        self.welcome(&job.made, !matches!(job.what, What::Trash | What::Delete) && job.is_recent());
         if job.what == What::Trash {
             self.places = places::load();
             self.watch_trash();
@@ -657,7 +672,10 @@ impl Files {
 
     /// Para lo que esté en marcha y espera a que recoja.
     pub fn stop(&mut self) {
+        self.extracting.iter().for_each(Extraction::cancel);
         self.jobs.stop();
+        let limit = Instant::now() + Duration::from_secs(10);
+        self.extracting.iter().for_each(|e| e.wait(limit));
     }
 
     fn receive(&mut self) {
@@ -673,6 +691,19 @@ impl Files {
         }
         for job in self.jobs.listen() {
             self.finish(job);
+        }
+        for i in (0..self.extracting.len()).rev() {
+            let Some(result) = self.extracting[i].finished() else { continue };
+            let extraction = self.extracting.remove(i);
+            self.notice = Some(match result {
+                Ok(Some(made)) => {
+                    let name = made.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    self.welcome(&[made], extraction.is_recent());
+                    format!("Extraído en «{name}».")
+                }
+                Ok(None) => "Cancelado.".into(),
+                Err(e) => format!("{e:#}."),
+            });
         }
         for change in self.changes.try_iter().collect::<Vec<_>>() {
             let id = match change {
@@ -725,7 +756,7 @@ impl App for Files {
     }
 
     fn close(&mut self) -> bool {
-        let working = self.jobs.running().next().is_some();
+        let working = self.jobs.running().next().is_some() || !self.extracting.is_empty();
         if working {
             self.dialog = Some(Dialog::Closing { leaving: false });
         }
@@ -770,10 +801,10 @@ impl App for Files {
         let thumbs = self.thumbs.end();
         let loading = self.preview.as_ref().is_some_and(|p| matches!(p.content, Content::Loading));
         let choosing = self.choice.as_ref().is_some_and(|c| c.incoming.is_some() || c.drawing.is_some());
-        let working = self.jobs.is_moving();
+        let working = self.jobs.is_moving() || !self.extracting.is_empty();
         if working {
             // Las tareas no avisan: se les pregunta mientras duran.
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+            ui.ctx().request_repaint_after(Duration::from_millis(60));
         }
         self.busy = reading || thumbs || changed || loading || choosing || !self.opening.is_empty();
         self.busy |= searching || working || self.paste_to.is_some() || self.dialog.as_ref().is_some_and(Dialog::is_counting);
@@ -1269,8 +1300,11 @@ impl Files {
             out.push(("Ver", "Espacio", Action::Preview));
             out.push(LINE);
         }
+        if self.jobs.trashed(&item.path).is_none() && self.selection().iter().all(|p| extract::can(p)) {
+            out.push(("Extraer aquí", "", Action::Extract));
+        }
         if self.tab().search.is_some() && !many {
-            out.insert(out.len() - 1, ("Ver en su carpeta", "", Action::Reveal(item.path.clone())));
+            out.insert(0, ("Ver en su carpeta", "", Action::Reveal(item.path.clone())));
         }
         match self.jobs.trashed(&item.path) {
             Some(card) => {

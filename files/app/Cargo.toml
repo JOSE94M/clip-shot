@@ -16,6 +16,8 @@ toml.workspace = true
 ui-kit.workspace = true
 # Decodifica los JPEG ya reducidos: una foto de 12 Mpx cuesta la cuarta parte.
 jpeg-decoder = { version = "0.3", default-features = false }
+# Que al descomprimir nada pueda escribir fuera de su carpeta.
+landlock = "0.4"
 md5 = "0.8"
 # Los datos de texto que exige la caché de miniaturas común.
 png = "0.18"
