@@ -16,8 +16,7 @@ pub struct Canvas<'a> {
 impl Canvas<'_> {
     /// Los mismos píxeles, como bytes RGBA.
     pub fn bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: `Color32` es `#[repr(C)]` sobre `[u8; 4]`, sin relleno.
-        unsafe { std::slice::from_raw_parts_mut(self.pixels.as_mut_ptr().cast(), self.pixels.len() * 4) }
+        bytemuck::cast_slice_mut(self.pixels)
     }
 }
 
@@ -118,7 +117,13 @@ fn draw_mesh(band: &mut Band, mesh: &Mesh, clip: Rect, tex: &Texture, scale: f32
     }
     // La fuente se pinta a escala 1:1; el resto de texturas se interpolan.
     let smooth = mesh.texture_id != TextureId::default();
+    let (top, bottom) = (clip[1] as f32, clip[3] as f32);
     for tri in mesh.indices.as_chunks::<3>().0 {
+        // Cada franja recorre todos los triángulos: los de otras se descartan ya.
+        let ys = tri.map(|i| mesh.vertices[i as usize].pos.y * scale);
+        if ys.iter().all(|y| *y <= top) || ys.iter().all(|y| *y >= bottom) {
+            continue;
+        }
         let v = [0, 1, 2].map(|i| {
             let mut v = mesh.vertices[tri[i] as usize];
             v.pos.x *= scale;
@@ -167,11 +172,16 @@ fn draw_triangle(band: &mut Band, v: &[Vertex; 3], clip: Clip, tex: &Texture, sm
     let texel = (v[0].uv == v[1].uv && v[1].uv == v[2].uv).then(|| sample(tex, v[0].uv.x, v[0].uv.y, false));
     let flat_color = texel.filter(|_| uniform).map(|t| tint(t, v[0].color));
 
-    // Atributos como planos f(x, y) = base + dx·x + dy·y.
+    // Atributos como planos f(x, y) = base + dx·x + dy·y. Casi siempre el color
+    // o la textura son iguales en los tres vértices, y no hay nada que calcular.
+    let inverse = 1.0 / area;
     let plane = |f: [f32; 3]| {
         let (d1, d2) = (f[1] - f[0], f[2] - f[0]);
-        let dx = (d1 * (c.y - a.y) - d2 * (b.y - a.y)) / area;
-        let dy = (d2 * (b.x - a.x) - d1 * (c.x - a.x)) / area;
+        if d1 == 0.0 && d2 == 0.0 {
+            return (f[0], 0.0, 0.0);
+        }
+        let dx = (d1 * (c.y - a.y) - d2 * (b.y - a.y)) * inverse;
+        let dy = (d2 * (b.x - a.x) - d1 * (c.x - a.x)) * inverse;
         (f[0] - dx * a.x - dy * a.y, dx, dy)
     };
     let ch = |i: usize| plane([0, 1, 2].map(|k| v[k].color.to_array()[i] as f32));

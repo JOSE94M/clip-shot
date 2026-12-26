@@ -60,7 +60,7 @@ impl Settings {
         let c = &mut self.config;
         let action = self.panel.show(ui, "Ajustes de archivos", &["Vista", "Apariencia"], false, |ui, _| {
             section(ui, "Qué se ve");
-            switch(ui, &mut c.tiles, "Fotos y vídeos en grande", "Si lo desactivas, salen en la lista como los demás.");
+            switch(ui, &mut c.tiles, "Fotos y vídeos en mosaico", "Si lo desactivas, salen en la lista como los demás.");
             switch(ui, &mut c.hidden, "Archivos ocultos", "Los que empiezan por un punto. También con Ctrl+H.");
             section(ui, "Orden al abrir la ventana");
             let now = ORDERS.iter().position(|o| *o == c.sort).unwrap_or(0);

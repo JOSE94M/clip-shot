@@ -1,8 +1,9 @@
 //! files-rs: ver y abrir carpetas. No modifica ningún archivo del usuario.
 
+#![forbid(unsafe_code)]
+
 mod folder;
 mod look;
-mod mosaic;
 mod open;
 mod pane;
 mod place;
@@ -57,17 +58,8 @@ pub fn background<T: Send + 'static>(waker: &Waker, work: impl FnOnce() -> T + S
     rx
 }
 
-/// Lo grande (fotos sin reducir) se devuelve al sistema en cuanto se suelta.
-fn save_memory() {
-    // SAFETY: solo cambia ajustes del asignador, antes de crear ningún hilo.
-    unsafe {
-        libc::mallopt(libc::M_MMAP_THRESHOLD, 256 << 10);
-        libc::mallopt(libc::M_ARENA_MAX, 2);
-    }
-}
-
 fn main() -> Result<()> {
-    save_memory();
+    ui_kit::save_memory();
     // El de la maqueta elegida («Noche»).
     ui_kit::load_theme_or(settings::APP, ui_kit::Theme::preset(4));
     let args: Vec<_> = std::env::args_os().skip(1).collect();

@@ -22,8 +22,8 @@ use ui_kit::egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
 const MEMORY: usize = 24 << 20;
 /// Carpetas de la caché común y lado mayor de lo que guardan.
 const SIZES: [(&str, u32); 4] = [("normal", 128), ("large", 256), ("x-large", 512), ("xx-large", 1024)];
-/// La que se crea si no hay ninguna que sirva.
-const MADE: (&str, u32) = SIZES[2];
+/// Las que se crean si no hay ninguna que sirva: la primera que llegue al hueco.
+const MADE: [(&str, u32); 2] = [SIZES[1], SIZES[2]];
 const WORKERS: usize = 4;
 /// Las que pasen de aquí se decodifican de una en una, para no llenar la memoria.
 const BIG: u64 = 12_000_000;
@@ -166,18 +166,19 @@ fn make(job: &Job, cache: &Path) -> Result<ColorImage> {
     let [w, h] = job.size;
     let uri = uri(&job.path);
     let name = format!("{:x}.png", md5::compute(&uri));
+    let made = MADE.into_iter().find(|(_, side)| *side >= w.max(h)).unwrap_or(MADE[1]);
     let stored = SIZES
         .iter()
         // Una más pequeña que el hueco se vería borrosa, salvo que no pueda haber otra mejor.
-        .filter(|(_, side)| *side >= w.max(h).min(MADE.1))
+        .filter(|(_, side)| *side >= w.max(h).min(made.1))
         .find_map(|(dir, _)| read_stored(&cache.join(dir).join(&name), job.modified));
     let small = match stored {
         Some(image) => image,
         None => {
-            let (image, whole) = decode(&job.path, [MADE.1; 2])?;
+            let (image, whole) = decode(&job.path, [made.1; 2])?;
             // Lo que ya es pequeño no gana nada guardándose otra vez.
             if !whole && !job.path.starts_with(cache) {
-                let _ = store(&cache.join(MADE.0), &name, &uri, job.modified, &image);
+                let _ = store(&cache.join(made.0), &name, &uri, job.modified, &image);
             }
             image
         }
@@ -389,7 +390,7 @@ mod tests {
                 assert!(r > 190 && g < 50 && a == 255, "{r} {g} {a}");
                 let _ = fs::remove_file(&path);
             }
-            assert_eq!(fs::read_dir(cache.join("x-large")).unwrap().count(), stored);
+            assert_eq!(fs::read_dir(cache.join("large")).unwrap().count(), stored);
             // Hecha para otra fecha, no vale.
             assert!(make(&Job { modified: 8, ..job }, &cache).is_err());
         }

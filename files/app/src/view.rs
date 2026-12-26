@@ -3,7 +3,6 @@
 use crate::{
     folder::{By, Entry, Kind},
     look,
-    mosaic::Mosaic,
     pane::{Order, Pane},
     places,
     thumbs::Thumbs,
@@ -14,8 +13,8 @@ use std::{path::Path, time::Duration};
 use ui_kit::{
     Palette,
     egui::{
-        self, Align, Align2, Color32, FontId, Id, PointerButton, Pos2, Rect, Response, ScrollArea, Sense, Shape, Stroke,
-        StrokeKind, Ui, UiBuilder, epaint::RectShape, pos2, style::ScrollAnimation, text::LayoutJob, vec2,
+        self, Align, Align2, Color32, FontId, Id, Mesh, PointerButton, Pos2, Rect, Response, ScrollArea, Sense, Shape, Stroke,
+        StrokeKind, TextureId, Ui, UiBuilder, epaint::Vertex, pos2, style::ScrollAnimation, text::LayoutJob, vec2,
     },
 };
 
@@ -24,6 +23,8 @@ pub const ROW: f32 = 45.0;
 pub const TITLES: f32 = 36.0;
 pub const PAD: f32 = 16.0;
 const GAP: f32 = 8.0;
+/// Fotos y vídeos, todos iguales. El ancho se ajusta un poco para llenar la fila.
+const TILE: egui::Vec2 = vec2(140.0, 92.0);
 /// Lo que tarda en avisar de que está leyendo: antes solo parpadearía.
 const PATIENCE: Duration = Duration::from_millis(250);
 
@@ -65,19 +66,16 @@ impl View<'_> {
             return label(ui.painter(), line, text, 14.0, pal.muted, Align::Min);
         }
 
-        let blocks = ((area.width() / 1080.0).round() as usize).max(1);
-        let mosaic = if self.side || area.width() < 460.0 { Mosaic::Narrow } else { Mosaic::Wide(blocks) };
-        let cell = vec2(
-            (area.width() - 2.0 * PAD + GAP) / mosaic.columns() as f32 - GAP,
-            if !self.side && pane.rows.len() <= 4 { 136.0 } else { 102.0 },
-        );
+        let room = area.width() - 2.0 * PAD + GAP;
+        let across = ((room / (TILE.x + GAP)).round() as usize).max(1);
+        let cell = vec2(room / across as f32 - GAP, TILE.y);
         // Con ficheros debajo, las fotos no pueden mandarlos a miles de puntos.
-        let limit = mosaic.fit(if matches!(mosaic, Mosaic::Narrow) { 4 } else { 2 });
+        let limit = across * if across < 5 { 3 } else { 2 };
         let folded = !pane.expanded && !pane.rows.is_empty() && pane.media.len() > limit;
         let shown = if folded { limit } else { pane.media.len() };
-        (pane.mosaic, pane.shown) = (mosaic, shown);
+        (pane.across, pane.shown) = (across, shown);
         let step = cell.y + GAP;
-        let photos = if shown == 0 { 0.0 } else { mosaic.rows(shown) as f32 * step + 10.0 };
+        let photos = if shown == 0 { 0.0 } else { shown.div_ceil(across) as f32 * step + 10.0 };
         let titles = if pane.rows.is_empty() { 0.0 } else { TITLES };
         let height = photos + titles + pane.rows.len() as f32 * ROW + 8.0;
         let reveal = std::mem::take(&mut pane.reveal);
@@ -89,9 +87,8 @@ impl View<'_> {
             ui.set_height(height);
             let origin = pos2(area.left(), area.top() - seen.top());
             let place = |n: usize| {
-                let [x, y, w, h] = mosaic.tile(n);
-                let min = origin + vec2(PAD + x as f32 * (cell.x + GAP), y as f32 * step);
-                Rect::from_min_size(min, vec2(w as f32 * (cell.x + GAP) - GAP, h as f32 * step - GAP))
+                let min = origin + vec2(PAD + (n % across) as f32 * (cell.x + GAP), (n / across) as f32 * step);
+                Rect::from_min_size(min, cell)
             };
             let first = origin.y + photos + titles;
             let line = |n: usize| Rect::from_min_size(pos2(area.left(), first + n as f32 * ROW), vec2(area.width(), ROW));
@@ -107,7 +104,7 @@ impl View<'_> {
 
             let from = (seen.top() / step).max(0.0) as usize;
             let to = (seen.bottom() / step).ceil().max(0.0) as usize;
-            for n in mosaic.visible(from, to, shown) {
+            for n in (from * across).min(shown)..(to * across).min(shown) {
                 // En píxeles enteros la foto se copia tal cual, sin interpolar.
                 let rect = snap(ui, place(n));
                 let entry = &pane.entries[pane.media[n] as usize];
@@ -259,7 +256,7 @@ impl View<'_> {
         if !opaque {
             p.rect_filled(rect, radius, self.pal.card);
         }
-        p.add(Shape::Rect(RectShape::filled(rect, radius, Color32::WHITE).with_texture(texture.id(), uv)));
+        p.add(Shape::mesh(rounded(texture.id(), rect, uv, radius as f32, scale)));
         true
     }
 
@@ -331,6 +328,41 @@ impl View<'_> {
         }
         self.respond(&r, entry);
     }
+}
+
+/// La imagen con las esquinas redondeadas. egui suavizaría todo el contorno,
+/// que ya cae en píxeles enteros: con muchas fotos a la vista era lo más caro.
+fn rounded(texture: TextureId, rect: Rect, uv: Rect, radius: f32, scale: f32) -> Mesh {
+    const STEPS: u32 = 8;
+    let mut mesh = Mesh::with_texture(texture);
+    let r = (radius * scale).round() / scale;
+    let at = |p: Pos2| uv.min + (p - rect.min) / rect.size() * uv.size();
+    let inside = rect.shrink(r);
+    for part in [
+        rect.with_min_y(inside.top()).with_max_y(inside.bottom()),
+        Rect::from_x_y_ranges(inside.x_range(), rect.top()..=inside.top()),
+        Rect::from_x_y_ranges(inside.x_range(), inside.bottom()..=rect.bottom()),
+    ] {
+        mesh.add_rect_with_uv(part, Rect::from_min_max(at(part.min), at(part.max)), Color32::WHITE);
+    }
+    let corners = [inside.right_bottom(), inside.left_bottom(), inside.left_top(), inside.right_top()];
+    for (quarter, center) in corners.into_iter().enumerate() {
+        let first = mesh.vertices.len() as u32;
+        let mut add = |pos: Pos2, color| mesh.vertices.push(Vertex { pos, uv: at(pos), color });
+        add(center, Color32::WHITE);
+        for step in 0..=STEPS {
+            let way = egui::Vec2::angled((quarter as f32 + step as f32 / STEPS as f32) * std::f32::consts::FRAC_PI_2);
+            // Un píxel de paso entre lo lleno y lo vacío.
+            add(center + way * (r - 0.5 / scale), Color32::WHITE);
+            add(center + way * (r + 0.5 / scale), Color32::TRANSPARENT);
+        }
+        for i in (0..STEPS).map(|step| first + 1 + step * 2) {
+            mesh.add_triangle(first, i, i + 2);
+            mesh.add_triangle(i, i + 1, i + 3);
+            mesh.add_triangle(i, i + 3, i + 2);
+        }
+    }
+    mesh
 }
 
 /// Dónde cae cada columna.

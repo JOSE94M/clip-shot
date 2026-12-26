@@ -3,7 +3,6 @@
 use crate::{
     Waker,
     folder::{self, By, Entry, Message},
-    mosaic::Mosaic,
     watch::{Watch, Watcher},
 };
 use std::{
@@ -46,8 +45,8 @@ pub struct Pane {
     pub reveal: bool,
     /// Espacio libre y total del disco.
     pub disk: (u64, u64),
-    /// El mosaico y cuántas piezas enseñaba el último fotograma.
-    pub mosaic: Mosaic,
+    /// Piezas por fila y en total que enseñaba el último fotograma.
+    pub across: usize,
     pub shown: usize,
     incoming: Option<Receiver<Message>>,
     /// Al releer, la lista nueva se junta aquí para no dejar la vista en blanco.
@@ -71,7 +70,7 @@ impl Pane {
             picked: None,
             reveal: false,
             disk: (0, 0),
-            mosaic: Mosaic::Narrow,
+            across: 1,
             shown: 0,
             fresh: None,
             watch: None,
@@ -190,19 +189,14 @@ impl Pane {
                 _ => None,
             };
         }
-        let [x, y, w, h] = self.mosaic.tile(i);
-        let covers = |x: usize, y: usize| {
-            (0..self.shown).find(|n| {
-                let [a, b, w, h] = self.mosaic.tile(*n);
-                (a..a + w).contains(&x) && (b..b + h).contains(&y)
-            })
-        };
+        let (column, row) = (i % self.across, i / self.across);
         match key {
-            Key::ArrowLeft => covers(x.checked_sub(1)?, y),
-            Key::ArrowRight => covers(x + w, y),
-            Key::ArrowUp => covers(x, y.checked_sub(1)?),
-            // Debajo puede no haber pieza si la última fila está a medias.
-            _ => covers(x, y + h).or(Some(self.shown)),
+            Key::ArrowLeft => (column > 0).then(|| i - 1),
+            Key::ArrowRight => (column + 1 < self.across && i + 1 < self.shown).then_some(i + 1),
+            Key::ArrowUp => i.checked_sub(self.across),
+            // La última fila puede estar a medias. Debajo de ella sigue la lista.
+            _ if row < (self.shown - 1) / self.across => Some((i + self.across).min(self.shown - 1)),
+            _ => Some(self.shown),
         }
     }
 

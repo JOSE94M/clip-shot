@@ -210,25 +210,35 @@ fn todo_se_puede_hacer_con_el_teclado() {
 #[test]
 fn las_flechas_recorren_el_mosaico_y_la_lista_sin_atascarse() {
     let mut s = Screen::new("mosaico");
-    for i in 0..9 {
+    for i in 0..20 {
         fs::write(s.root.join(format!("foto{i}.jpg")), "no es una foto").unwrap();
     }
     s.key(Modifiers::CTRL, Key::R);
-    s.key(Modifiers::NONE, Key::ArrowDown);
-    assert_eq!(s.picked(), "foto0.jpg");
-    s.key(Modifiers::NONE, Key::ArrowRight);
-    assert_eq!(s.picked(), "foto1.jpg");
-    for (key, end) in [(Key::ArrowDown, "nota.txt"), (Key::ArrowUp, "foto")] {
-        for _ in 0..8 {
-            s.key(Modifiers::NONE, key);
-        }
-        assert!(s.picked().starts_with(end), "{key:?}: {}", s.picked());
-    }
-    // La última pieza solo dice cuántas quedan; teclear su nombre las enseña.
+    let go = |s: &mut Screen, key, name: &str| {
+        s.key(Modifiers::NONE, key);
+        assert_eq!(s.picked(), name, "{key:?}");
+    };
+    // Siete por fila y dos filas: la última pieza dice cuántas quedan.
+    go(&mut s, Key::ArrowDown, "foto0.jpg");
+    go(&mut s, Key::ArrowRight, "foto1.jpg");
+    go(&mut s, Key::ArrowDown, "foto8.jpg");
+    go(&mut s, Key::ArrowDown, "a");
+    go(&mut s, Key::ArrowDown, "nota.txt");
+    go(&mut s, Key::ArrowUp, "a");
+    go(&mut s, Key::ArrowUp, "foto13.jpg");
+    go(&mut s, Key::ArrowRight, "foto13.jpg");
+    go(&mut s, Key::ArrowUp, "foto6.jpg");
+    // Teclear el nombre de una escondida las enseña todas.
     assert!(!s.app.tab().main.expanded);
-    s.frame(vec![Event::Text("FOTO8".into())]);
+    s.frame(vec![Event::Text("FOTO19".into())]);
     s.settle();
-    assert_eq!(s.picked(), "foto8.jpg");
+    assert_eq!(s.picked(), "foto19.jpg");
+    // La última fila está a medias: se baja a la última pieza, no se salta.
+    s.key(Modifiers::NONE, Key::Home);
+    (0..6).for_each(|_| s.key(Modifiers::NONE, Key::ArrowRight));
+    go(&mut s, Key::ArrowDown, "foto13.jpg");
+    go(&mut s, Key::ArrowDown, "foto19.jpg");
+    go(&mut s, Key::ArrowDown, "a");
 }
 
 #[test]
@@ -375,7 +385,6 @@ fn medir() {
     const SIZE: [usize; 2] = [2560, 1440];
     let Ok(dirs) = std::env::var("MEDIR") else { return };
     let (dir, side) = dirs.split_once(':').map_or((dirs.as_str(), None), |(a, b)| (a, Some(b)));
-    crate::save_memory();
     ui_kit::Theme::preset(4).activate().unwrap();
     let start = Instant::now();
     let mut app = Files::new(dir.into(), Config::default(), places::xdg("XDG_CACHE_HOME", ".cache").join("thumbnails"));

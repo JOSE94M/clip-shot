@@ -9,7 +9,9 @@ description = "Ventana Wayland (wl_shm) + egui rasterizado por software"
 toml.workspace = true
 serde.workspace = true
 anyhow.workspace = true
-egui.workspace = true
+bytemuck = "1"
+egui = { workspace = true, features = ["bytemuck"] }
+libc.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 wayland-protocols-wlr.workspace = true
