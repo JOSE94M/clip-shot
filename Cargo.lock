@@ -742,6 +742,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "files-index"
+version = "0.6.0"
+dependencies = [
+ "nucleo-matcher",
+ "rustix",
+ "tempfile",
+]
+
+[[package]]
+name = "files-ops"
+version = "0.6.0"
+dependencies = [
+ "chrono",
+ "rustix",
+ "tempfile",
+]
+
+[[package]]
 name = "files-rs"
 version = "0.6.0"
 dependencies = [

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ui-kit", "clip/*", "shot/*", "clock", "files/app"]
+members = ["crates/ui-kit", "clip/*", "shot/*", "clock", "files/*"]
 
 [workspace.package]
 version = "0.6.0"
@@ -9,6 +9,8 @@ license = "MIT"
 
 [workspace.dependencies]
 ui-kit = { path = "crates/ui-kit" }
+files-index = { path = "files/index" }
+files-ops = { path = "files/ops" }
 clip-core = { path = "clip/core" }
 clip-storage = { path = "clip/storage" }
 clip-ipc = { path = "clip/ipc" }
