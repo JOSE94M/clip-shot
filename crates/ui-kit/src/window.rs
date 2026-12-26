@@ -1000,6 +1000,7 @@ impl Dispatch<WlKeyboard, ()> for State {
             wl_keyboard::Event::Enter { surface, .. } => {
                 st.keyboard_win = st.window_of(&surface);
                 st.keyboard_focus = true;
+                st.push(st.keyboard_win, Event::WindowFocused(true));
             }
             wl_keyboard::Event::Leave { .. } => {
                 st.repeat = None;

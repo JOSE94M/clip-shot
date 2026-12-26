@@ -330,7 +330,7 @@ fn cerrar_con_algo_en_marcha_pregunta() {
     let mut s = conflicts("cerrar");
     assert!(!s.app.close());
     s.settle();
-    assert!(matches!(s.app.dialog, Some(Dialog::Closing { leaving: false })));
+    assert!(matches!(s.app.dialog, Some(Dialog::Closing { leaving: None })));
     s.press_button(size, 0.0);
     assert!(s.app.dialog.is_none() && !s.app.finished() && s.app.jobs.list[0].conflict.is_some());
     s.app.apply(Action::CloseTab(0), 0.0);
@@ -786,7 +786,7 @@ fn expulsar_espera_a_las_copias_y_sale_del_disco() {
     s.app.apply(Action::Enter(disk.clone()), 0.0);
     s.app.paste(disk.join("b"), vec![s.root.join("grande.bin")], false);
     s.app.jobs.list[0].toggle_pause();
-    s.app.ejecting.push(Ejecting { volumes: vec![Volume::fake("MI USB", Some(disk.clone()))], result: None });
+    s.app.ejecting.push(Ejecting::disks(vec![Volume::fake("MI USB", Some(disk.clone()))]));
     for _ in 0..5 {
         s.frame(vec![]);
     }
@@ -810,6 +810,7 @@ fn show_disks(s: &mut Screen) {
         path: volume.mount.clone().unwrap_or_default(),
         first,
         volume: Some(volume),
+        share: None,
     };
     s.app.places = vec![place(usb, false), place(Volume::fake("Disco de 29,8 GB", None), false)];
     s.settle();
@@ -858,4 +859,137 @@ fn capturas_de_discos() {
         s.save(&format!("{out}/previa-{name}.png"));
         s.key(NONE, Key::Escape);
     }
+}
+
+/// Con una carpeta SFTP conectada en un GVfs aparte: `RED` es dónde está, y
+/// `SERVIDOR`, el proceso que la sirve, que aquí se congela a ratos. Sirve los
+/// archivos de este mismo equipo, así que solo se toca la carpeta de la prueba.
+#[test]
+#[ignore]
+fn una_red_caida_no_para_la_ventana() {
+    let (Ok(red), Ok(server)) = (std::env::var("RED"), std::env::var("SERVIDOR")) else { return };
+    let signal = |what: &str| assert!(std::process::Command::new("kill").arg(what).args(server.split_whitespace()).status().unwrap().success());
+    // Fotogramas durante un rato, hasta que se cumpla; devuelve si se cumplió y lo que tardó el peor.
+    let run = |s: &mut Screen, seconds: f64, until: &dyn Fn(&mut Files) -> bool| {
+        let (start, mut worst) = (Instant::now(), 0.0f64);
+        while start.elapsed().as_secs_f64() < seconds {
+            let t = Instant::now();
+            s.frame(vec![]);
+            worst = worst.max(t.elapsed().as_secs_f64());
+            if until(&mut s.app) {
+                return (true, worst);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (false, worst)
+    };
+    let mut s = Screen::with_files("red");
+    let place = s.app.places.iter().position(|l| l.icon == look::NETWORK).expect("sale en la barra lateral");
+    assert_eq!((s.app.places[place].name.as_str(), s.app.places[place].path.as_path()), ("prueba (ana)", Path::new(&red)));
+    image::RgbImage::from_pixel(900, 600, image::Rgb([200, 30, 30])).save(s.root.join("a/foto.jpg")).unwrap();
+    image::RgbImage::from_pixel(900, 600, image::Rgb([200, 30, 30])).save(s.root.join("local.jpg")).unwrap();
+    let there = PathBuf::from(format!("{red}{}", s.root.display()));
+
+    // Con la red bien, como cualquier carpeta.
+    s.app.apply(Action::Go(there.clone()), 0.0);
+    s.settle();
+    let names = |app: &mut Files| app.tab().main.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+    assert!(s.app.tab().main.remote && names(&mut s.app).contains(&"1.txt".to_string()));
+    s.app.paste(there.join("a"), vec![there.join("1.txt"), s.root.join("2.txt")], false);
+    s.settle();
+    assert!(s.root.join("a/1.txt").exists() && s.root.join("a/2.txt").exists(), "{}", s.notice());
+    s.app.paste(there.clone(), vec![there.join("a/1.txt")], false);
+    s.settle();
+    println!("pegar donde ya hay: conflicto={}", s.app.jobs.list.iter().any(|j| j.conflict.is_some()));
+    s.key(NONE, Key::Escape);
+    s.app.start(What::Move, vec![Operation::Move { from: there.join("a/2.txt"), to: there.join("a/b/2.txt") }]);
+    s.settle();
+    println!("mover: {:?}", s.app.jobs.list.iter().find_map(|j| j.failure.as_ref().map(|f| f.why.clone())));
+    assert!(s.root.join("a/b/2.txt").exists() && !s.root.join("a/2.txt").exists());
+    s.app.start(What::Rename, vec![Operation::Rename { from: there.join("3.txt"), to: there.join("tres.txt") }]);
+    s.app.start(What::Create, vec![Operation::CreateDir(there.join("nueva"))]);
+    s.settle();
+    println!("crear y cambiar nombre: {:?}", s.app.jobs.list.iter().map(|j| j.failure.as_ref().map(|f| f.why.clone())).collect::<Vec<_>>());
+    // Aunque la red no avise, lo hecho desde aquí se ve.
+    assert!(run(&mut s, 5.0, &|app| names(app).contains(&"tres.txt".into()) && names(app).contains(&"nueva".into())).0, "{:?}", names(&mut s.app));
+    s.app.start(What::Trash, vec![Operation::Trash(there.join("tres.txt"))]);
+    run(&mut s, 2.0, &|app| app.jobs.list.iter().any(|j| j.failure.is_some()));
+    println!("papelera: {:?}", s.app.jobs.list.iter().find_map(|j| j.failure.as_ref().map(|f| f.why.clone())));
+    s.key(NONE, Key::Escape);
+    s.app.start(What::Delete, vec![Operation::Delete(there.join("tres.txt"))]);
+    s.settle();
+    assert!(!s.root.join("tres.txt").exists());
+    s.key(CTRL, Key::F);
+    s.write("fotto");
+    assert_eq!(s.picked(), "foto.jpg");
+    s.key(NONE, Key::Escape);
+    s.app.apply(Action::Go(there.join("a")), 0.0);
+    let photo = there.join("a/foto.jpg");
+    let made = |app: &mut Files, path: &Path| app.thumbs.has(path);
+    assert!(run(&mut s, 5.0, &|app| made(app, &photo)).0, "miniatura de red");
+
+    // El servidor deja de contestar.
+    s.app.apply(Action::NewTab(there.clone()), 0.0);
+    s.settle();
+    signal("-STOP");
+    let mut worst = vec![];
+    let mut act = |s: &mut Screen, what: &'static str, action: Action| {
+        let t = Instant::now();
+        s.app.apply(action, 0.0);
+        let took = t.elapsed().as_secs_f64();
+        worst.push((what, took.max(run(s, 0.3, &|_| false).1)));
+    };
+    act(&mut s, "recargar", Action::Reload);
+    act(&mut s, "entrar", Action::Enter(there.join("a")));
+    act(&mut s, "nueva pestaña", Action::NewTab(there.join("a/b")));
+    act(&mut s, "carpeta nueva", Action::NewFolder);
+    s.app.dialog = None;
+    act(&mut s, "buscar", Action::Search);
+    act(&mut s, "cerrar búsqueda", Action::CloseSearch);
+    act(&mut s, "abrir con", Action::OpenWith(there.join("1.txt")));
+    s.app.choice = None;
+    act(&mut s, "ir", Action::Go(there.join("a/b/c")));
+    s.app.dialog = Some(Dialog::properties(vec![there.join("1.txt")], &s.app.waker));
+    act(&mut s, "propiedades", Action::Reload);
+    s.app.dialog = None;
+    s.app.paste(there.clone(), vec![s.root.join("local.jpg")], false);
+    act(&mut s, "pegar", Action::Reload);
+    println!("peor fotograma con la red caída: {worst:.3?}");
+    assert!(worst.iter().all(|(_, t)| *t < 0.45));
+    assert!(worst.iter().filter(|(_, t)| *t > 0.25).count() <= 2, "solo se espera una vez");
+    // Lo local sigue como siempre, con sus miniaturas.
+    s.app.apply(Action::NewTab(s.root.clone()), 0.0);
+    let local = s.root.join("local.jpg");
+    assert!(run(&mut s, 3.0, &|app| made(app, &local)).0, "miniatura local");
+    // Y se dice qué pasa.
+    s.app.apply(Action::Tab(1), 0.0);
+    s.app.apply(Action::Go(there.join("a/b")), 0.0);
+    run(&mut s, 5.5, &|_| false);
+    if let Ok(out) = std::env::var("SALIDA") {
+        s.painter = Some(ui_kit::Painter::default());
+        s.ctx = egui::Context::default();
+        ui_kit::dark_theme(&s.ctx);
+        run(&mut s, 0.1, &|_| false);
+        let bytes: Vec<u8> = s.pixels.iter().flat_map(|p| p.to_array()).collect();
+        image::save_buffer(format!("{out}/caida.png"), &bytes, s.size.x as u32, s.size.y as u32, image::ColorType::Rgba8).unwrap();
+    }
+    assert!(!s.app.tab().main.listed);
+    // Al volver, se abre sola y la copia acaba.
+    signal("-CONT");
+    let copied = s.root.join("local.jpg");
+    assert!(run(&mut s, 10.0, &|app| app.tab().main.listed).0, "se abre sola");
+    println!("tras volver: {:?}, copia intacta {}", names(&mut s.app), copied.exists());
+    s.key(NONE, Key::Escape);
+    s.app.jobs.list.clear();
+
+    // Caída otra vez, se puede desconectar.
+    signal("-STOP");
+    let share = s.app.places[place].share.clone().unwrap();
+    s.app.apply(Action::Disconnect(share), 0.0);
+    let start = Instant::now();
+    let (done, worst) = run(&mut s, 40.0, &|app| app.ejecting.is_empty());
+    println!("desconectar caída: {done} en {:.1?}, peor {worst:.3}: {}", start.elapsed(), s.notice());
+    assert!(done && worst < 0.45);
+    assert!(run(&mut s, 5.0, &|app| !app.places.iter().any(|l| l.icon == look::NETWORK)).0, "ya no sale");
+    signal("-CONT");
 }

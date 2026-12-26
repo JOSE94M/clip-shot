@@ -8,6 +8,7 @@ mod folder;
 mod icons;
 mod jobs;
 mod look;
+mod net;
 mod open;
 mod pane;
 mod place;
@@ -94,7 +95,8 @@ fn main() -> Result<()> {
             }
             text => {
                 let path = text.and_then(places::from_uri).unwrap_or_else(|| PathBuf::from(one));
-                path.canonicalize().or_else(|_| std::path::absolute(&path)).context("ruta no válida")?
+                let real = net::ask(&path, |p| p.canonicalize().ok()).flatten();
+                real.map_or_else(|| std::path::absolute(&path), Ok).context("ruta no válida")?
             }
         },
         _ => bail!("solo se puede abrir un sitio cada vez\n\n{HELP}"),

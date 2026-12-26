@@ -16,6 +16,7 @@ use crate::{
     search::Search,
     settings::{Config, Outcome, Settings},
     thumbs::Thumbs,
+    net::{self, Share},
     usb::{self, Volume},
     view::{self, HEAD, PAD, View, label},
     watch::{Change, Watch, Watcher},
@@ -92,6 +93,7 @@ pub enum Action {
     /// Montar un disco y abrirlo.
     Mount(Volume),
     Eject(Volume),
+    Disconnect(Share),
     Search,
     /// Pasa de buscar aquí a buscar en todo el equipo, o al revés.
     SearchWhole,
@@ -176,20 +178,39 @@ struct Choice {
     drawing: Option<Receiver<Vec<Option<ColorImage>>>>,
 }
 
-/// Un disco que se está expulsando, o que espera a que terminen con él.
+/// Un disco o una carpeta de red que se está quitando, o que espera a que
+/// terminen con él.
 struct Ejecting {
-    volumes: Vec<Volume>,
+    name: String,
+    mounts: Vec<PathBuf>,
+    remote: bool,
+    /// Lo que hay que hacer, si aún no se ha empezado.
+    work: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
     result: Option<Receiver<Result<()>>>,
 }
 
 impl Ejecting {
-    fn name(&self) -> String {
-        let names: Vec<_> = self.volumes.iter().map(|v| format!("«{}»", v.name)).collect();
-        names.join(" y ")
+    fn disks(volumes: Vec<Volume>) -> Self {
+        let names: Vec<_> = volumes.iter().map(|v| format!("«{}»", v.name)).collect();
+        let mounts = volumes.iter().filter_map(|v| v.mount.clone()).collect();
+        let work = Box::new(move || usb::eject(&volumes));
+        Self { name: names.join(" y "), mounts, remote: false, work: Some(work), result: None }
+    }
+
+    fn share(share: Share) -> Self {
+        let (name, mounts) = (format!("«{}»", share.name), vec![share.path.clone()]);
+        Self { name, mounts, remote: true, work: Some(Box::new(move || share.disconnect())), result: None }
     }
 
     fn has(&self, path: &Path) -> bool {
-        self.volumes.iter().filter_map(|v| v.mount.as_ref()).any(|m| path.starts_with(m))
+        self.mounts.iter().any(|m| path.starts_with(m))
+    }
+
+    fn doing(&self) -> String {
+        match self.remote {
+            true => format!("Desconectando {}…", self.name),
+            false => format!("Expulsando {}… No lo quites todavía.", self.name),
+        }
     }
 }
 
@@ -213,6 +234,8 @@ pub struct Files {
     extracting: Vec<Extraction>,
     mounting: Vec<Receiver<Result<PathBuf>>>,
     ejecting: Vec<Ejecting>,
+    /// Se está mirando qué hay conectado con GVfs, que no avisa.
+    looking: Option<Receiver<bool>>,
     /// «Hacer lo mismo con todos», en la pregunta que hay a la vista.
     same_for_all: bool,
     clipboard: Clipboard,
@@ -261,6 +284,7 @@ impl Files {
             extracting: vec![],
             mounting: vec![],
             ejecting: vec![],
+            looking: None,
             same_for_all: false,
             clipboard: Clipboard::accepting(&jobs::LISTS[1..]),
             paste_to: None,
@@ -278,9 +302,10 @@ impl Files {
             busy: true,
         };
         files.watch_trash();
+        files.look_for_shares();
         files.disk_watch = files.watcher.add(Path::new("/dev/disk/by-uuid"));
         // Un archivo abre su carpeta y queda elegido.
-        match start.parent().filter(|_| start.is_file()) {
+        match start.parent().filter(|_| net::ask(&start, Path::is_file).unwrap_or(false)) {
             Some(dir) => {
                 files.add_tab(dir.to_path_buf());
                 files.tab().main.pick(start);
@@ -461,10 +486,11 @@ impl Files {
                 if volumes.is_empty() {
                     self.places = places::load();
                     self.notice = Some(format!("«{}» ya no está conectado.", volume.name));
-                } else if !self.ejecting.iter().any(|e| volumes.iter().any(|v| e.volumes.contains(v))) {
-                    self.ejecting.push(Ejecting { volumes, result: None });
+                } else {
+                    self.remove(Ejecting::disks(volumes));
                 }
             }
+            Action::Disconnect(share) => self.remove(Ejecting::share(share)),
             Action::Search => {
                 let (hidden, waker) = (self.order.hidden, self.waker.clone());
                 let tab = self.tab();
@@ -535,6 +561,7 @@ impl Files {
             }
             Action::Reload => {
                 self.places = places::load();
+                self.look_for_shares();
                 self.tab().panes().for_each(|p| p.changed(None));
             }
             Action::Tab(i) => self.select(i),
@@ -615,8 +642,9 @@ impl Files {
     }
 
     fn paste(&mut self, dir: PathBuf, paths: Vec<PathBuf>, cut: bool) {
-        let here = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-        let is_here = |p: &PathBuf| p.parent().is_some_and(|up| up == dir || up.canonicalize().is_ok_and(|up| up == here));
+        let real = |p: &Path| net::ask(p, |p| p.canonicalize().ok()).flatten();
+        let here = real(&dir).unwrap_or_else(|| dir.clone());
+        let is_here = |p: &PathBuf| p.parent().is_some_and(|up| up == dir || real(up).is_some_and(|up| up == here));
         let steps: Vec<_> = paths
             .iter()
             .filter(|p| !(cut && is_here(p)))
@@ -662,9 +690,9 @@ impl Files {
         self.let_go(&paths);
         let mut steps = vec![];
         for path in paths {
-            let card = self.jobs.trashed(&path).flatten().filter(|c| c.exists());
+            let card = self.jobs.trashed(&path).flatten().filter(|c| net::ask(c, Path::exists).unwrap_or(false));
             // El motor no sigue enlaces por el camino.
-            let real = path.parent().and_then(|up| Some(up.canonicalize().ok()?.join(path.file_name()?)));
+            let real = path.parent().and_then(|up| Some(net::ask(up, |p| p.canonicalize().ok())??.join(path.file_name()?)));
             steps.extend([real.or(Some(path)), card].into_iter().flatten().map(Operation::Delete));
         }
         self.start(What::Delete, steps);
@@ -691,7 +719,10 @@ impl Files {
     /// tarea larga ya se estará a otra cosa: entonces no se toca lo elegido.
     fn welcome(&mut self, made: &[PathBuf], choose: bool) {
         for pane in self.tabs.iter_mut().flat_map(Tab::panes) {
-            let Ok(real) = pane.dir.canonicalize() else { continue };
+            if pane.remote {
+                pane.changed(None);
+            }
+            let Some(real) = net::ask(&pane.dir, |p| p.canonicalize().ok()).flatten() else { continue };
             let here = made.iter().filter(|p| p.parent() == Some(&real)).filter_map(|p| Some(pane.dir.join(p.file_name()?)));
             let here: Vec<_> = here.collect();
             if !here.is_empty() {
@@ -710,6 +741,18 @@ impl Files {
             self.watch_trash();
         }
         self.notice = job.summary(self.jobs.can_undo()).or(self.notice.take());
+    }
+
+    fn look_for_shares(&mut self) {
+        if self.looking.is_none() {
+            self.looking = Some(background(&self.waker, net::look));
+        }
+    }
+
+    fn remove(&mut self, what: Ejecting) {
+        if !self.ejecting.iter().any(|e| what.mounts.iter().any(|m| e.has(m))) {
+            self.ejecting.push(what);
+        }
     }
 
     /// Cierra lo que haya abierto de un disco que se va a quitar.
@@ -733,24 +776,22 @@ impl Files {
     fn eject(&mut self) {
         for i in (0..self.ejecting.len()).rev() {
             let mut disk = self.ejecting.remove(i);
-            let name = disk.name();
+            let name = disk.name.clone();
             let result = match &disk.result {
                 Some(result) => {
                     // Que pulsar otra cosa no borre el aviso.
-                    self.notice.get_or_insert_with(|| format!("Expulsando {name}… No lo quites todavía."));
+                    self.notice.get_or_insert_with(|| disk.doing());
                     result.try_recv().ok()
                 }
                 None => {
-                    let used = |path: &Path| disk.has(path);
-                    let mounts = disk.volumes.iter().filter_map(|v| v.mount.as_deref()).collect::<Vec<_>>();
-                    let working = self.jobs.list.iter().any(|j| mounts.iter().any(|m| j.touches(m)));
-                    if working || self.extracting.iter().any(|e| used(&e.path)) {
-                        self.notice = Some(format!("{name} se expulsará al terminar lo que está en marcha."));
+                    let working = self.jobs.list.iter().any(|j| disk.mounts.iter().any(|m| j.touches(m)));
+                    if working || self.extracting.iter().any(|e| disk.has(&e.path)) {
+                        let what = if disk.remote { "desconectará" } else { "expulsará" };
+                        self.notice = Some(format!("{name} se {what} al terminar lo que está en marcha."));
                     } else {
                         self.leave(&disk);
                         self.notice = None;
-                        let volumes = disk.volumes.clone();
-                        disk.result = Some(background(&self.waker, move || usb::eject(&volumes)));
+                        disk.result = disk.work.take().map(|work| background(&self.waker, work));
                     }
                     None
                 }
@@ -759,7 +800,10 @@ impl Files {
                 None => self.ejecting.insert(i, disk),
                 Some(result) => {
                     self.places = places::load();
+                    self.look_for_shares();
                     self.notice = Some(match result {
+                        Ok(()) if disk.remote => format!("{name} está desconectado."),
+                        Err(e) if disk.remote => format!("No se ha podido desconectar {name}: {e:#}."),
                         Ok(()) => format!("Ya puedes quitar {name}."),
                         Err(e) => format!("No se ha podido expulsar {name}: {e:#}."),
                     });
@@ -804,6 +848,12 @@ impl Files {
             });
         }
         self.eject();
+        if let Some(changed) = self.looking.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.looking = None;
+            if changed {
+                self.places = places::load();
+            }
+        }
         for i in (0..self.mounting.len()).rev() {
             let Ok(result) = self.mounting[i].try_recv() else { continue };
             self.mounting.remove(i);
@@ -872,7 +922,7 @@ impl App for Files {
     fn close(&mut self) -> bool {
         let working = self.jobs.running().next().is_some() || !self.extracting.is_empty();
         if working {
-            self.dialog = Some(Dialog::Closing { leaving: false });
+            self.dialog = Some(Dialog::Closing { leaving: None });
         }
         !working
     }
@@ -889,6 +939,11 @@ impl App for Files {
         self.waker.0.get_or_init(|| ui.ctx().clone());
         if self.thumbs.begin(ui.ctx()) {
             ui.ctx().request_repaint();
+        }
+        // Mientras se estaba en otra ventana puede haber cambiado, y la red no avisa.
+        if ui.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+            self.look_for_shares();
+            self.tab().panes().filter(|p| p.remote).for_each(|p| p.changed(None));
         }
         self.receive();
         let (order, watcher, waker) = (self.order, self.watcher.clone(), self.waker.clone());
@@ -921,7 +976,7 @@ impl App for Files {
             ui.ctx().request_repaint_after(Duration::from_millis(60));
         }
         self.busy = reading || thumbs || changed || loading || choosing || !self.opening.is_empty();
-        self.busy |= !self.mounting.is_empty() || !self.ejecting.is_empty();
+        self.busy |= self.looking.is_some() || !self.mounting.is_empty() || !self.ejecting.is_empty();
         self.busy |= searching || working || self.paste_to.is_some() || self.dialog.as_ref().is_some_and(Dialog::is_counting);
         if changed {
             ui.ctx().request_repaint();
@@ -963,6 +1018,7 @@ impl Files {
             side: false,
             active: !on_side,
             thumbs: &mut self.thumbs,
+            remote: false,
             actions,
             over: self.clipboard.over().map(|o| o.pos),
             targets: &mut targets,
@@ -1103,13 +1159,15 @@ impl Files {
                 }
                 let at = Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(20.0, 20.0));
                 look::paint(p, at, place.icon, if on { pal.accent } else { pal.muted });
-                let removable = place.volume.as_ref().filter(|_| mounted);
-                let name = rect.with_min_x(rect.left() + 44.0).with_max_x(rect.right() - if removable.is_some() { 42.0 } else { 6.0 });
+                let volume = place.volume.as_ref().filter(|_| mounted).map(|v| ("Expulsar", Action::Eject(v.clone())));
+                let share = place.share.as_ref().filter(|s| s.can_disconnect()).map(|s| ("Desconectar", Action::Disconnect(s.clone())));
+                let removal = volume.or(share);
+                let name = rect.with_min_x(rect.left() + 44.0).with_max_x(rect.right() - if removal.is_some() { 42.0 } else { 6.0 });
                 label(p, name, &place.name, 14.5, if mounted { pal.text } else { pal.muted }, Align::Min);
-                if let Some(volume) = removable {
+                if let Some((what, action)) = removal {
                     let button = view::icon_button(ui, pos2(rect.right() - 20.0, rect.center().y), look::EJECT, &format!("expulsar {i}"), pal, true);
-                    if button.on_hover_text("Expulsar").clicked() {
-                        actions.push(Action::Eject(volume.clone()));
+                    if button.on_hover_text(what).clicked() {
+                        actions.push(action);
                     }
                 }
                 if let Some(volume) = place.volume.as_ref().filter(|_| !mounted) {
@@ -1221,14 +1279,16 @@ impl Files {
                 None => self.tab().main.dir.join(text),
             };
             // Quita la barra del final, los «..» y los enlaces a medias.
-            let path = path.canonicalize().unwrap_or(path);
-            if path.is_dir() {
-                actions.push(Action::Go(path));
-            } else if let Some(dir) = path.parent().filter(|_| path.exists()) {
-                self.go(Place::new(dir.to_path_buf()));
-                self.tab().main.pick(path);
-            } else {
-                self.notice = Some(format!("No existe «{text}»."));
+            let found = net::ask(&path, |p| p.canonicalize().ok().map(|real| (real.is_dir(), real)));
+            match found {
+                Some(Some((true, path))) => actions.push(Action::Go(path)),
+                Some(Some((false, path))) => {
+                    self.go(Place::new(path.parent().unwrap_or(&path).to_path_buf()));
+                    self.tab().main.pick(path);
+                }
+                Some(None) => self.notice = Some(format!("No existe «{text}».")),
+                // Se abre igual: la propia carpeta dice que no contesta.
+                None => actions.push(Action::Go(path)),
             }
         }
         ui.ctx().request_repaint();

@@ -1,7 +1,7 @@
 //! Las operaciones en marcha y lo que se puede deshacer. Copiar, mover y
 //! borrar lo hace `files-ops` en otro hilo; aquí solo se le escucha.
 
-use crate::{places, view};
+use crate::{net, places, view};
 use files_ops::{Decision, Event, Operation, Phase, Task, Trash, Undo};
 use std::{
     fs, io,
@@ -87,6 +87,17 @@ impl Job {
             Operation::CreateDir(p) | Operation::Trash(p) | Operation::Delete(p) | Operation::Restore(p) => p.starts_with(disk),
             // No dice de dónde: por si acaso.
             Operation::Undo(_) => true,
+        })
+    }
+
+    /// Lo que tiene entre manos es de red: puede no acabar nunca.
+    pub fn is_remote(&self) -> bool {
+        self.steps.iter().any(|step| match step {
+            Operation::Rename { from, to } | Operation::Copy { from, to } | Operation::Move { from, to } => {
+                net::is_remote(from) || net::is_remote(to)
+            }
+            Operation::CreateDir(p) | Operation::Trash(p) | Operation::Delete(p) | Operation::Restore(p) => net::is_remote(p),
+            Operation::Undo(_) => false,
         })
     }
 
@@ -289,7 +300,7 @@ impl Jobs {
     /// Olvida lo que ya no está. Mientras se recuerde, el disco no recupera el
     /// sitio de lo que se haya borrado de la papelera.
     pub fn forget_missing(&mut self) {
-        self.past.iter_mut().for_each(|p| p.retain(|(path, _)| fs::symlink_metadata(path).is_ok()));
+        self.past.iter_mut().for_each(|p| p.retain(|(path, _)| net::ask(path, |p| fs::symlink_metadata(p).is_ok()).unwrap_or(true)));
         self.past.retain(|p| !p.is_empty());
     }
 

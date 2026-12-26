@@ -12,6 +12,8 @@ use std::{fs, os::unix::fs::MetadataExt};
 /// Para lo que no tiene vuelta atrás.
 const DANGER: Color32 = Color32::from_rgb(0xb8, 0x3a, 0x4e);
 const JOB: f32 = 50.0;
+/// Lo que se espera al salir a algo de red que no contesta.
+const GIVE_UP: Duration = Duration::from_secs(10);
 
 /// Con el día y la hora: aquí se viene a distinguir un archivo de otro.
 fn moment(meta: &fs::Metadata) -> String {
@@ -59,14 +61,14 @@ pub enum Dialog {
     Name { dir: PathBuf, old: Option<PathBuf>, text: String, ready: bool, error: String },
     Delete { paths: Vec<PathBuf>, inside: Counting },
     Properties { title: String, lines: Vec<(&'static str, String)>, inside: Counting },
-    /// Se quiere cerrar con algo en marcha; `leaving` si ya se está parando.
-    Closing { leaving: bool },
+    /// Se quiere cerrar con algo en marcha; `leaving`, desde cuándo se está parando.
+    Closing { leaving: Option<Instant> },
 }
 
 impl Dialog {
     pub fn new_folder(dir: PathBuf) -> Self {
         let names = std::iter::once("Carpeta nueva".to_string()).chain((2..).map(|n| format!("Carpeta nueva {n}")));
-        let text = names.into_iter().find(|n| fs::symlink_metadata(dir.join(n)).is_err()).unwrap();
+        let text = names.into_iter().find(|n| !exists(&dir.join(n))).unwrap();
         Self::Name { dir, old: None, text, ready: false, error: String::new() }
     }
 
@@ -85,9 +87,11 @@ impl Dialog {
         let mut lines = vec![("Está en", up)];
         let title = match &paths[..] {
             [path] => {
-                match fs::symlink_metadata(path) {
-                    Ok(meta) => lines.extend(details(path, &meta)),
-                    Err(e) => lines.push(("Aviso", jobs::explain(&e, What::Copy))),
+                let ask = |path: &Path| fs::symlink_metadata(path).map(|meta| details(path, &meta));
+                match net::ask(path, ask) {
+                    Some(Ok(more)) => lines.extend(more),
+                    Some(Err(e)) => lines.push(("Aviso", jobs::explain(&e, What::Copy))),
+                    None => lines.push(("Aviso", "la red no contesta".into())),
                 }
                 path.file_name().map_or("/".into(), |n| n.to_string_lossy().into_owned())
             }
@@ -102,6 +106,11 @@ impl Dialog {
             _ => false,
         }
     }
+}
+
+/// Si la red no contesta se da por libre: el motor no pisa nada.
+fn exists(path: &Path) -> bool {
+    net::ask(path, |p| fs::symlink_metadata(p).is_ok()).unwrap_or(false)
 }
 
 fn details(path: &Path, meta: &fs::Metadata) -> Vec<(&'static str, String)> {
@@ -130,7 +139,7 @@ fn check_name(dir: &Path, name: &str, old: Option<&Path>) -> Result<PathBuf, &'s
         "." | ".." => Err("Ese nombre está reservado."),
         _ if name.contains(['/', '\0']) => Err("No puede llevar «/»."),
         _ if name.len() > 255 => Err("Es demasiado largo."),
-        _ if old != Some(&to) && fs::symlink_metadata(&to).is_ok() => Err("Ya hay algo con ese nombre."),
+        _ if old != Some(&to) && exists(&to) => Err("Ya hay algo con ese nombre."),
         _ => Ok(to),
     }
 }
@@ -170,7 +179,7 @@ impl Files {
     /// Esc: cierra lo que se esté preguntando sin hacer nada más.
     pub(super) fn dismiss(&mut self) -> bool {
         match &self.dialog {
-            Some(Dialog::Closing { leaving: true }) => return true,
+            Some(Dialog::Closing { leaving: Some(_) }) => return true,
             Some(_) => {
                 self.dialog = None;
                 return true;
@@ -216,7 +225,7 @@ impl Files {
                     if !std::mem::replace(ready, true) {
                         r.request_focus();
                         // Lo normal es cambiar el nombre y dejar la extensión.
-                        let file = old.as_ref().filter(|p| !p.is_dir());
+                        let file = old.as_ref().filter(|p| !net::ask(p, Path::is_dir).unwrap_or(false));
                         let stem = file.and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().chars().count());
                         let range = egui::text::CCursorRange::two(
                             egui::text::CCursor::new(0),
@@ -304,24 +313,30 @@ impl Files {
             Dialog::Closing { leaving } => {
                 if self.jobs.running().next().is_none() && self.extracting.is_empty() {
                     // Acabó solo mientras se decidía: solo se cierra si se pidió parar.
-                    self.done = *leaving;
+                    self.done = leaving.is_some();
+                    return false;
+                }
+                // Una red caída puede no soltar nunca lo que se le ha pedido.
+                let stuck = leaving.is_some_and(|since| since.elapsed() > GIVE_UP);
+                if stuck && self.jobs.running().all(Job::is_remote) && self.extracting.iter().all(|e| net::is_remote(&e.path)) {
+                    self.done = true;
                     return false;
                 }
                 let mut pressed = None;
                 modal(ui, full, "cerrar", vec2(520.0, 216.0), pal, |ui, rect| {
-                    ui.heading(if *leaving { "Parando…" } else { "Todavía hay algo en marcha" });
+                    ui.heading(if leaving.is_some() { "Parando…" } else { "Todavía hay algo en marcha" });
                     ui.add_space(10.0);
                     let titles = self.jobs.running().map(Job::title).chain(self.extracting.iter().map(Extraction::title));
                     for title in titles.take(2) {
                         ui.add(egui::Label::new(title).truncate());
                     }
                     ui.label(RichText::new("Si lo paras, lo que ya está hecho se queda y no queda nada a medias.").color(pal.muted));
-                    if !*leaving {
+                    if leaving.is_none() {
                         pressed = buttons(ui, rect, pal, &[("Parar y salir", None), ("Seguir", Some(pal.accent))]);
                     }
                 });
                 if pressed == Some(0) {
-                    *leaving = true;
+                    *leaving = Some(Instant::now());
                     self.jobs.list.iter_mut().for_each(Job::cancel);
                     self.extracting.iter().for_each(Extraction::cancel);
                     ui.ctx().request_repaint();
@@ -335,10 +350,11 @@ impl Files {
         let job = &mut self.jobs.list[i];
         let Some((from, to)) = job.conflict.clone() else { return };
         let all = &mut self.same_for_all;
-        let describe = |path: &Path| match fs::symlink_metadata(path) {
-            Ok(m) if m.is_dir() => format!("carpeta, {}", moment(&m)),
-            Ok(m) => format!("{}, {}", exact(m.len()), moment(&m)),
-            Err(_) => "ya no está".into(),
+        let describe = |path: &Path| match net::ask(path, |p| fs::symlink_metadata(p)) {
+            Some(Ok(m)) if m.is_dir() => format!("carpeta, {}", moment(&m)),
+            Some(Ok(m)) => format!("{}, {}", exact(m.len()), moment(&m)),
+            Some(Err(_)) => "ya no está".into(),
+            None => "la red no contesta".into(),
         };
         let name = to.file_name().unwrap_or_default().to_string_lossy();
         let place = title(to.parent().unwrap_or(&to));
@@ -355,7 +371,7 @@ impl Files {
                 });
             }
             ui.add_space(6.0);
-            let warning = if to.is_dir() {
+            let warning = if net::ask(&to, Path::is_dir).unwrap_or(false) {
                 "Sustituir lleva a la papelera la carpeta que hay, con todo lo que tiene: no las junta."
             } else {
                 "Sustituir lleva a la papelera el que hay."

@@ -3,6 +3,7 @@
 use crate::{
     Waker,
     folder::{self, By, Entry, Message},
+    net,
     watch::{Watch, Watcher},
 };
 use std::{
@@ -49,6 +50,8 @@ pub struct Pane {
     awaited: Vec<PathBuf>,
     /// Son resultados de una búsqueda: guardan su orden y no se releen.
     pub found: bool,
+    /// Es de red: puede no contestar, y no avisa de los cambios.
+    pub remote: bool,
     /// Qué decir si no hay nada.
     pub empty: &'static str,
     /// Hay que desplazarse hasta lo elegido.
@@ -78,6 +81,7 @@ impl Pane {
     fn blank(dir: PathBuf) -> Self {
         Self {
             incoming: None,
+            remote: net::is_remote(&dir),
             dir,
             entries: vec![],
             media: vec![],

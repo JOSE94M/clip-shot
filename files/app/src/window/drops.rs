@@ -37,7 +37,10 @@ pub fn is_pulled(r: &egui::Response) -> bool {
 impl Load {
     fn new(data: Arc<Format>) -> Self {
         let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-        Self { paths: jobs::from_clipboard(&data).0, disks: places::all_mounts(&mounts), data }
+        let mut disks = places::all_mounts(&mounts);
+        // Para el núcleo, todo lo de GVfs es un mismo disco.
+        disks.extend(net::shares().into_iter().map(|s| s.path));
+        Self { paths: jobs::from_clipboard(&data).0, disks, data }
     }
 
     fn disk(&self, path: &Path) -> Option<&PathBuf> {

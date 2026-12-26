@@ -32,6 +32,10 @@ const EDGE: f32 = 48.0;
 const TILE: egui::Vec2 = vec2(140.0, 92.0);
 /// Lo que tarda en avisar de que está leyendo: antes solo parpadearía.
 const PATIENCE: Duration = Duration::from_millis(250);
+/// Con esto sin noticias de la red, algo pasa.
+const SILENCE: Duration = Duration::from_secs(5);
+/// Una foto de red se trae entera para hacer su miniatura.
+const HEAVY: u64 = 20 << 20;
 
 pub struct View<'a> {
     pub pal: Palette,
@@ -43,6 +47,8 @@ pub struct View<'a> {
     /// Es la que recibe el teclado.
     pub active: bool,
     pub thumbs: &'a mut Thumbs,
+    /// Lo que se ve es de red.
+    pub remote: bool,
     pub actions: &'a mut Vec<Action>,
     /// Dónde está lo que se arrastra por encima, si hay algo.
     pub over: Option<Pos2>,
@@ -53,6 +59,7 @@ pub struct View<'a> {
 impl View<'_> {
     pub fn body(&mut self, ui: &mut Ui, area: Rect, pane: &mut Pane) {
         let pal = self.pal;
+        self.remote = pane.remote;
         // Debajo de todo: recoge las pulsaciones en lo vacío.
         let blank = ui.interact(area, Id::unique(("vacío", self.side)), Sense::CLICK);
         if let (true, Some(at)) = (blank.clicked(), blank.interact_pointer_pos()) {
@@ -68,6 +75,15 @@ impl View<'_> {
             Some(e) => Some(e.as_str()),
             None if pane.len() > 0 => None,
             None if pane.listed => Some(pane.empty),
+            None if wait.is_zero() && pane.remote => {
+                let left = SILENCE.saturating_sub(pane.opened.elapsed());
+                if left.is_zero() {
+                    Some("Esta carpeta de red no contesta. Se sigue esperando.")
+                } else {
+                    ui.ctx().request_repaint_after(left);
+                    Some("Conectando…")
+                }
+            }
             None if wait.is_zero() => Some("Leyendo…"),
             None => {
                 ui.ctx().request_repaint_after(wait);
@@ -281,12 +297,12 @@ impl View<'_> {
 
     /// Pinta la miniatura y devuelve si había algo que pintar.
     fn picture(&mut self, p: &egui::Painter, rect: Rect, radius: u8, entry: &Entry) -> bool {
-        if !entry.kind.is_media() {
+        if !entry.kind.is_media() || (self.remote && (entry.kind != Kind::Photo || entry.size > HEAVY)) {
             return false;
         }
         let scale = p.pixels_per_point();
         let size = [rect.width(), rect.height()].map(|v| (v * scale).round().max(1.0) as u32);
-        let Some((texture, opaque)) = self.thumbs.get(&entry.path, entry.modified, size) else { return false };
+        let Some((texture, opaque)) = self.thumbs.get(&entry.path, entry.modified, size, self.remote) else { return false };
         // Mientras llega la del tamaño nuevo, la anterior se recorta sin deformar.
         let [tw, th] = texture.resolution().map(|v| v as f32);
         let k = (tw / rect.width()).min(th / rect.height());

@@ -1,6 +1,9 @@
 //! Leer y ordenar carpetas. Solo lectura.
 
-use crate::{Waker, watch::{Watch, Watcher}};
+use crate::{
+    Waker, net,
+    watch::{Watch, Watcher},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
@@ -126,8 +129,10 @@ pub fn read(dir: PathBuf, watcher: Arc<Watcher>, waker: Waker) -> Receiver<Messa
 }
 
 fn send(dir: &Path, watcher: &Arc<Watcher>, waker: &Waker, tx: &Sender<Message>) -> Result<(), SendError<Message>> {
+    // La red no avisa de lo que cambia, y ponerse a vigilarla puede no acabar.
+    let remote = net::is_remote(dir);
     // Antes de leer: lo que cambie mientras tanto también se verá.
-    if let Some(watch) = watcher.add(dir) {
+    if !remote && let Some(watch) = watcher.add(dir) {
         tx.send(Message::Watching(watch))?;
     }
     let list = match fs::read_dir(dir) {
@@ -136,7 +141,8 @@ fn send(dir: &Path, watcher: &Arc<Watcher>, waker: &Waker, tx: &Sender<Message>)
     };
     let (mut batch, mut folders, mut total, mut last) = (Vec::new(), Vec::new(), 0, Instant::now());
     for entry in list.flatten().filter_map(|e| Entry::read(e.path())) {
-        if entry.kind == Kind::Folder {
+        // Contar lo que hay en cada una sería otra vuelta al servidor por carpeta.
+        if entry.kind == Kind::Folder && !remote {
             folders.push((total, entry.path.clone()));
         }
         total += 1;

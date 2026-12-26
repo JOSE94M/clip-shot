@@ -1,8 +1,8 @@
 //! Buscar por nombre en una carpeta y todo lo que tiene dentro, o en todos los
-//! discos del equipo. Los nombres se
-//! leen al abrir la búsqueda, en otro hilo, y se sueltan al cerrarla.
+//! discos del equipo. Los nombres se leen al abrir la búsqueda, en otro hilo, y
+//! se sueltan al cerrarla.
 
-use crate::{Waker, folder::Entry, pane::Pane, places};
+use crate::{Waker, folder::Entry, net, pane::Pane, places};
 use files_index::{Index, Options};
 use std::{
     fs,
@@ -47,14 +47,17 @@ impl Search {
         let (tx, results) = channel();
         let (cancel, waker) = (Arc::new(AtomicBool::new(false)), waker.clone());
         // Con un enlace como raíz no se leería nada.
-        let root = if whole { "/".into() } else { from.canonicalize().unwrap_or(from.clone()) };
+        let root = if whole { "/".into() } else { net::ask(&from, |p| p.canonicalize().ok()).flatten().unwrap_or(from.clone()) };
         let mut pane = Pane::found(root.clone());
         pane.empty = "Escribe parte de un nombre, aunque no sea exacto.";
         pane.listed = true;
         let stop = cancel.clone();
         std::thread::spawn(move || {
-            let mounts = if whole { fs::read_to_string("/proc/self/mountinfo").unwrap_or_default() } else { String::new() };
-            let options = Options { hidden, avoid: places::not_disks(&mounts), ..Options::default() };
+            let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+            let mut avoid = if whole { places::not_disks(&mounts) } else { net::mounts(&mounts) };
+            // Salvo que se busque justo en una de ellas.
+            avoid.retain(|p| !root.starts_with(p));
+            let options = Options { hidden, avoid, ..Options::default() };
             let Some(index) = Index::build(&root, &options, &stop) else { return };
             while let Ok(mut text) = incoming.recv() {
                 // Si se ha seguido escribiendo, solo cuenta lo último.

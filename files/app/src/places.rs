@@ -2,6 +2,7 @@
 
 use crate::{
     look::{self, Icon},
+    net::{self, Share},
     usb::{self, Volume},
 };
 use std::{
@@ -19,6 +20,7 @@ pub struct Location {
     pub first: bool,
     /// Si es un disco que se puede quitar. Sin montar todavía no tiene carpeta.
     pub volume: Option<Volume>,
+    pub share: Option<Share>,
 }
 
 pub fn home() -> PathBuf {
@@ -36,28 +38,35 @@ pub fn load() -> Vec<Location> {
     let read = |path: PathBuf| fs::read_to_string(path).unwrap_or_default();
     let own = user_dirs(&read(config.join("user-dirs.dirs")), &home);
     let marks = bookmarks(&read(config.join("gtk-3.0/bookmarks")));
-    let disks = disks();
+    let shares = net::shares();
+    let mut disks = disks();
+    disks.retain(|d| !shares.iter().any(|s| s.path == *d));
     let trash = trash().join("files");
 
-    let mut out = vec![Location { name: "Inicio".into(), icon: look::HOME, path: home, first: false, volume: None }];
+    let mut out = vec![Location { name: "Inicio".into(), icon: look::HOME, path: home, first: false, volume: None, share: None }];
     let known = |out: &[Location], path: &Path| out.iter().any(|l| l.path == path);
     for (icon, path) in own {
-        if path.is_dir() && !known(&out, &path) {
-            out.push(Location { name: name(&path), icon, path, first: false, volume: None });
+        if net::ask(&path, Path::is_dir).unwrap_or(true) && !known(&out, &path) {
+            out.push(Location { name: name(&path), icon, path, first: false, volume: None, share: None });
         }
     }
     // De favoritos y discos no se mira si existen: una red caída tardaría en contestar.
     let marks = marks.into_iter().map(|(path, label)| (look::STAR, label.unwrap_or_else(|| name(&path)), path));
     let disks = disks.into_iter().map(|path| (look::DISK, name(&path), path)).collect::<Vec<_>>();
-    let has_trash = trash.is_dir();
-    let trash = has_trash.then(|| (look::TRASH, "Papelera".to_string(), trash));
-    for group in [marks.collect::<Vec<_>>(), disks, trash.into_iter().collect()] {
+    let trash = trash.is_dir().then(|| (look::TRASH, "Papelera".to_string(), trash));
+    let online = shares.iter().map(|s| (look::NETWORK, s.name.clone(), s.path.clone())).collect();
+    for group in [marks.collect::<Vec<_>>(), disks, online, trash.into_iter().collect()] {
         let mut first = true;
         for (icon, name, path) in group {
             if !known(&out, &path) {
-                out.push(Location { name, icon, path, first, volume: None });
+                out.push(Location { name, icon, path, first, volume: None, share: None });
                 first = false;
             }
+        }
+    }
+    for share in shares {
+        if let Some(place) = out.iter_mut().find(|l| l.path == share.path) {
+            place.share = Some(share);
         }
     }
     let mut waiting = vec![];
@@ -71,9 +80,11 @@ pub fn load() -> Vec<Location> {
     }
     // Los que están sin montar, con los demás discos.
     let at = out.iter().rposition(|l| l.icon == look::DISK).map(|i| i + 1);
-    let (at, mut first) = at.map_or((out.len() - usize::from(has_trash), true), |i| (i, false));
+    let groups = |l: &Location| [look::NETWORK, look::TRASH].contains(&l.icon);
+    let end = out.iter().position(groups).unwrap_or(out.len());
+    let (at, mut first) = at.map_or((end, true), |i| (i, false));
     for (i, volume) in waiting.into_iter().enumerate() {
-        out.insert(at + i, Location { name: volume.name.clone(), icon: look::DISK, path: PathBuf::new(), first, volume: Some(volume) });
+        out.insert(at + i, Location { name: volume.name.clone(), icon: look::DISK, path: PathBuf::new(), first, volume: Some(volume), share: None });
         first = false;
     }
     out

@@ -26,6 +26,8 @@ const SIZES: [(&str, u32); 4] = [("normal", 128), ("large", 256), ("x-large", 51
 /// Las que se crean si no hay ninguna que sirva: la primera que llegue al hueco.
 const MADE: [(&str, u32); 2] = [SIZES[1], SIZES[2]];
 const WORKERS: usize = 4;
+/// Con la red caída se quedan esperando: que sobren para los discos.
+const REMOTE: usize = 2;
 /// Las que pasen de aquí se decodifican de una en una, para no llenar la memoria.
 const BIG: u64 = 12_000_000;
 const HUGE: u64 = 100_000_000;
@@ -38,12 +40,24 @@ struct Job {
     path: PathBuf,
     modified: i64,
     size: [u32; 2],
+    remote: bool,
 }
 
 #[derive(Default)]
 struct Queue {
     jobs: Vec<Job>,
     running: HashSet<PathBuf>,
+    remote: usize,
+}
+
+impl Queue {
+    fn next(&mut self) -> Option<Job> {
+        let i = self.jobs.iter().rposition(|j| !j.remote || self.remote < REMOTE)?;
+        let job = self.jobs.remove(i);
+        self.remote += usize::from(job.remote);
+        self.running.insert(job.path.clone());
+        Some(job)
+    }
 }
 
 struct Thumb {
@@ -75,16 +89,14 @@ impl Thumbs {
                     let job = {
                         let mut q = queue.0.lock().unwrap();
                         loop {
-                            match q.jobs.pop() {
-                                Some(job) => {
-                                    q.running.insert(job.path.clone());
-                                    break job;
-                                }
+                            match q.next() {
+                                Some(job) => break job,
                                 None => q = queue.1.wait(q).unwrap(),
                             }
                         }
                     };
                     let image = make(&job, &cache).ok();
+                    queue.0.lock().unwrap().remote -= usize::from(job.remote);
                     if tx.send((job, image)).is_err() {
                         return;
                     }
@@ -114,14 +126,19 @@ impl Thumbs {
 
     /// La miniatura, si está. Si falta, es de otro tamaño o el archivo ha
     /// cambiado, queda pedida.
-    pub fn get(&mut self, path: &Path, modified: i64, size: [u32; 2]) -> Option<(&TextureHandle, bool)> {
+    pub fn get(&mut self, path: &Path, modified: i64, size: [u32; 2], remote: bool) -> Option<(&TextureHandle, bool)> {
         let ready = self.ready.get_mut(path);
         if ready.as_ref().is_none_or(|t| t.modified != modified || (t.texture.is_some() && t.size != size)) {
-            self.wanted.push(Job { path: path.to_path_buf(), modified, size });
+            self.wanted.push(Job { path: path.to_path_buf(), modified, size, remote });
         }
         let thumb = ready?;
         thumb.last_used = self.frame;
         Some((thumb.texture.as_ref()?, thumb.opaque))
+    }
+
+    #[cfg(test)]
+    pub fn has(&self, path: &Path) -> bool {
+        self.ready.get(path).is_some_and(|t| t.texture.is_some())
     }
 
     /// Cambia la cola por lo que se ve ahora. Devuelve si queda algo por hacer.
@@ -445,7 +462,7 @@ mod tests {
         for (name, stored) in [("a.jpg", 1), ("b.png", 2)] {
             let path = dir.join(name);
             RgbImage::from_pixel(1600, 900, image::Rgb([200, 40, 40])).save(&path).unwrap();
-            let job = Job { path: path.clone(), modified: 7, size: [160, 100] };
+            let job = Job { path: path.clone(), modified: 7, size: [160, 100], remote: false };
             // La segunda vez sale de la caché: el original ya no está.
             for _ in 0..2 {
                 let image = make(&job, &cache).unwrap();
@@ -479,7 +496,7 @@ mod tests {
         run("ffmpeg", &["-v", "error", "-display_rotation", "90", "-i", "v.mp4", "-c", "copy", "girado.mp4"]);
         for name in ["-ñ 100%.pdf", "v.mp4", "girado.mp4"] {
             let path = dir.join(name);
-            let job = Job { path: path.clone(), modified: 7, size: [140, 92] };
+            let job = Job { path: path.clone(), modified: 7, size: [140, 92], remote: false };
             for _ in 0..2 {
                 let image = make(&job, &cache).unwrap();
                 assert_eq!(image.resolution(), [140, 92]);
@@ -495,10 +512,21 @@ mod tests {
         // Lo que no es lo que dice ser, ni rompe ni deja nada.
         for name in ["malo.pdf", "malo.mkv"] {
             fs::write(dir.join(name), "#EXTM3U\nhttp://127.0.0.1/x").unwrap();
-            assert!(make(&Job { path: dir.join(name), modified: 1, size: [140, 92] }, &cache).is_err());
+            assert!(make(&Job { path: dir.join(name), modified: 1, size: [140, 92], remote: false }, &cache).is_err());
         }
         assert_eq!(fs::read_dir(cache.join("large")).unwrap().count(), 3);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn la_red_no_ocupa_todos_los_hilos() {
+        let job = |name: &str, remote| Job { path: name.into(), modified: 0, size: [1, 1], remote };
+        let jobs = vec![job("disco", false), job("red1", true), job("red2", true), job("red3", true)];
+        let mut q = Queue { jobs, ..Default::default() };
+        let mut next = || q.next().map(|j| j.path.to_string_lossy().into_owned());
+        assert_eq!([next(), next(), next(), next()], [Some("red3".into()), Some("red2".into()), Some("disco".into()), None]);
+        q.remote -= 1;
+        assert_eq!(q.next().unwrap().path, Path::new("red1"));
     }
 
     #[test]
@@ -508,11 +536,11 @@ mod tests {
         let mut image = RgbaImage::from_pixel(64, 64, image::Rgba([10, 20, 30, 0]));
         image.put_pixel(0, 0, image::Rgba([10, 20, 30, 255]));
         image.save(dir.join("icono.png")).unwrap();
-        let made = make(&Job { path: dir.join("icono.png"), modified: 1, size: [64, 64] }, &cache).unwrap();
+        let made = make(&Job { path: dir.join("icono.png"), modified: 1, size: [64, 64], remote: false }, &cache).unwrap();
         assert_eq!((made.pixels()[0].a(), made.pixels()[2000].a()), (255, 0));
         assert!(!cache.exists());
         fs::write(dir.join("rota.jpg"), b"no es una foto").unwrap();
-        assert!(make(&Job { path: dir.join("rota.jpg"), modified: 1, size: [16, 10] }, &cache).is_err());
+        assert!(make(&Job { path: dir.join("rota.jpg"), modified: 1, size: [16, 10], remote: false }, &cache).is_err());
         assert_eq!(fit(&dir.join("icono.png"), [500, 300]).unwrap().resolution(), [64, 64]);
         fs::remove_dir_all(&dir).unwrap();
     }
