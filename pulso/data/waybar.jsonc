@@ -1,0 +1,10 @@
+{
+  "custom/pulso": {
+    "exec": "pulso-rs --waybar",
+    "return-type": "json",
+    "exec-on-event": false,
+    "restart-interval": 5,
+    "tooltip": false,
+    "on-click": "pulso-rs --window"
+  }
+}
