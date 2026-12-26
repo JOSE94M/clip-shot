@@ -3,11 +3,12 @@ use egui::Color32 as Color;
 use serde::{Deserialize, Serialize};
 use std::{cell::Cell, fs, path::PathBuf};
 
-pub const PRESETS: [(&str, [&str; 4]); 4] = [
+pub const PRESETS: [(&str, [&str; 4]); 5] = [
     ("Ciruela", ["#19161F", "#302A39", "#F8F3FF", "#C8A2FF"]),
     ("Cobre", ["#1C1715", "#342A26", "#FFF5EC", "#FFAF72"]),
     ("Cereza", ["#20141B", "#39232F", "#FFF1F6", "#FF8BAF"]),
     ("Grafito", ["#141416", "#29292D", "#F6F6F8", "#E0DFE5"]),
+    ("Noche", ["#17161B", "#24232A", "#EEECF2", "#B7A6FF"]),
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -133,7 +134,12 @@ pub fn write_config(path: &std::path::Path, value: &impl Serialize) -> Result<()
     Ok(result?)
 }
 pub fn load_theme(app: &str) {
+    load_theme_or(app, Theme::default());
+}
+/// Como `load_theme`, con otros colores mientras no se elijan unos.
+pub fn load_theme_or(app: &str, usual: Theme) {
     let result = (|| -> Result<()> {
+        usual.activate()?;
         let path = config_path(app, "theme.toml");
         if path.try_exists()? {
             toml::from_str::<Theme>(&fs::read_to_string(path)?)?.activate()?;

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Archivos (files-rs)
+Comment=Gestor de archivos
+TryExec=/usr/bin/files-rs
+Exec=/usr/bin/files-rs %F
+Icon=files-rs
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+StartupWMClass=files-rs

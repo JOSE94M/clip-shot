@@ -1,6 +1,7 @@
 //! Ventanas Wayland y bucle de eventos.
 
 use crate::{
+    clipboard::{Clipboard, Desk, Drag},
     keyboard::Keyboard,
     shortcut::{Shortcut, ShortcutEditor},
     raster::{Canvas, Painter},
@@ -8,12 +9,13 @@ use crate::{
 use anyhow::{Context as _, Result, bail};
 use egui::{Color32, CursorIcon, Event, Pos2, Rect, pos2, vec2};
 use rustix::{
-    event::{PollFd, PollFlags, Timespec, poll},
+    event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll},
     fs::{MemfdFlags, ftruncate, memfd_create},
     mm::{MapFlags, ProtFlags, mmap, munmap},
 };
 use std::{
     os::fd::{AsFd, BorrowedFd},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use wayland_client::{
@@ -22,6 +24,7 @@ use wayland_client::{
     protocol::{
         wl_buffer::{self, WlBuffer},
         wl_callback::{self, WlCallback},
+        wl_data_source::WlDataSource,
         wl_compositor::WlCompositor,
         wl_keyboard::{self, WlKeyboard},
         wl_output::{self, WlOutput},
@@ -106,6 +109,18 @@ pub trait App {
         None
     }
     fn finished(&self) -> bool;
+    /// Se ha pedido cerrar una `Toplevel`. Con `false` sigue abierta.
+    fn close(&mut self) -> bool {
+        true
+    }
+    /// Lo devuelven las aplicaciones que copian y pegan.
+    fn clipboard(&mut self) -> Option<&mut Clipboard> {
+        None
+    }
+    /// Hasta dónde se puede encoger una `Toplevel`. De fábrica, nada.
+    fn min_size(&self) -> Option<(u32, u32)> {
+        None
+    }
     /// Posición de una ventana `Floating`, en puntos.
     fn position(&self) -> (i32, i32) {
         (0, 0)
@@ -137,6 +152,7 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
     let shapes = globals.bind::<WpCursorShapeManagerV1, _, _>(&qh, 1..=1, ()).ok();
     let mut st = State {
         app_events: Vec::new(),
+        compositor: globals.bind(&qh, 4..=6, ())?,
         shm: globals.bind(&qh, 1..=1, ())?,
         native_rgba: false,
         outputs,
@@ -159,12 +175,16 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
         repeat: None,
         repeat_info: (25, 600),
         closed: false,
+        close_asked: false,
+        desk: None,
+        serial: 0,
+        press: None,
+        dragging: None,
         start: Instant::now(),
     };
     // Formatos de shm, nombres de monitores y capacidades del asiento.
     queue.roundtrip(&mut st)?;
 
-    let compositor: WlCompositor = globals.bind(&qh, 4..=6, ())?;
     let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
     let fractional: Option<WpFractionalScaleManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
     let layer_shell: Option<ZwlrLayerShellV1> = globals.bind(&qh, 1..=4, ()).ok();
@@ -177,9 +197,16 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
         }
         _ => vec![None],
     };
+    // Con `Context::request_repaint`, otros hilos despiertan la ventana.
+    let wake = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?);
+    if app.clipboard().is_some()
+        && let Some(seat) = &st.seat
+    {
+        st.desk = Desk::new(&globals, seat, &qh, wake.clone());
+    }
     for target in targets {
         let win = st.windows.len();
-        let surface = compositor.create_surface(&qh, win);
+        let surface = st.compositor.create_surface(&qh, win);
         let viewport = viewporter.as_ref().map(|v| v.get_viewport(&surface, &qh, ()));
         if let (Some(f), Some(_)) = (&fractional, &viewport) {
             f.get_fractional_scale(&surface, &qh, win);
@@ -216,7 +243,8 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
                     size = (*width, *height);
                     top.set_title(title.clone());
                     top.set_app_id(app_id.clone());
-                    top.set_min_size(*width as i32, *height as i32);
+                    let min = app.min_size().unwrap_or(size);
+                    top.set_min_size(min.0 as i32, min.1 as i32);
                     if let Ok(deco) = globals.bind::<ZxdgDecorationManagerV1, _, _>(&qh, 1..=1, ()) {
                         let d = deco.get_toplevel_decoration(&top, &qh, ());
                         d.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
@@ -234,6 +262,15 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
 
         let ctx = egui::Context::default();
         crate::dark_theme(&ctx);
+        // Ctrl y + agrandaría lo dibujado, pero no la ventana: se saldría.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let (waker, here) = (wake.clone(), std::thread::current().id());
+        ctx.set_request_repaint_callback(move |_| {
+            // Lo que se pide al dibujar ya sale en `repaint_delay`.
+            if std::thread::current().id() != here {
+                let _ = rustix::io::write(&*waker, &1u64.to_ne_bytes());
+            }
+        });
         app.opened(win, &target.map(|i| st.outputs[i].1.clone()).unwrap_or_default());
         st.windows.push(Window {
             surface,
@@ -263,6 +300,13 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
     while !st.closed && !app.finished() {
         let now = Instant::now();
         st.fire_repeat(now);
+        if std::mem::take(&mut st.close_asked) {
+            if app.close() {
+                break;
+            }
+            st.windows.iter_mut().for_each(|w| w.dirty = true);
+        }
+        st.serve(app, &qh)?;
         for win in 0..st.windows.len() {
             st.windows[win].events.extend(
                 st.app_events.extract_if(.., |(w, _)| *w == win).map(|(_, e)| e),
@@ -308,6 +352,8 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
         if app.finished() {
             break;
         }
+        // Lo que haya pedido al dibujar no puede esperar al siguiente fotograma.
+        st.serve(app, &qh)?;
 
         queue.flush()?;
         if queue.dispatch_pending(&mut st)? > 0 {
@@ -319,7 +365,7 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
             Timespec { tv_sec: d.as_secs() as _, tv_nsec: d.subsec_nanos() as _ }
         });
         let wl_fd = guard.connection_fd();
-        let mut fds = vec![PollFd::new(&wl_fd, PollFlags::IN)];
+        let mut fds = vec![PollFd::new(&wl_fd, PollFlags::IN), PollFd::new(&*wake, PollFlags::IN)];
         if let Some(fd) = &cancel {
             fds.push(PollFd::new(fd, PollFlags::IN));
         }
@@ -327,8 +373,13 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
             Ok(_) | Err(rustix::io::Errno::INTR) => {}
             Err(e) => return Err(e.into()),
         }
-        if fds.get(1).is_some_and(|f| !f.revents().is_empty()) {
+        if fds.get(2).is_some_and(|f| !f.revents().is_empty()) {
             break;
+        }
+        if !fds[1].revents().is_empty() {
+            let _ = rustix::io::read(&*wake, &mut [0u8; 8]);
+            let now = Instant::now();
+            st.windows.iter_mut().for_each(|w| w.repaint_at = Some(now));
         }
         if fds[0].revents().is_empty() {
             drop(guard);
@@ -477,9 +528,10 @@ struct Repeat {
     at: Instant,
 }
 
-struct State {
+pub(crate) struct State {
     /// Eventos pendientes de repartir: (ventana, evento).
     app_events: Vec<(usize, Event)>,
+    compositor: WlCompositor,
     shm: WlShm,
     native_rgba: bool,
     outputs: Vec<(WlOutput, OutputInfo)>,
@@ -503,6 +555,14 @@ struct State {
     /// (teclas por segundo, retardo inicial en ms)
     repeat_info: (i32, i32),
     closed: bool,
+    close_asked: bool,
+    pub desk: Option<Desk>,
+    /// La última pulsación: copiar exige decir cuál lo pidió.
+    serial: u32,
+    /// La que mantiene pulsado el botón izquierdo.
+    press: Option<u32>,
+    /// Lo que se arrastra desde aquí y lo que acompaña al ratón.
+    dragging: Option<(WlDataSource, WlSurface, Buffer)>,
     start: Instant,
 }
 
@@ -545,9 +605,85 @@ impl State {
         let (modifiers, win) = (kb.modifiers, self.keyboard_win);
         if let Some(key) = pressed.key {
             self.push(win, Event::Key { key, physical_key: None, pressed: true, repeat, modifiers });
+            // En un campo de texto; fuera de él, la aplicación atiende la tecla.
+            if modifiers.command_only()
+                && let Some(desk) = &self.desk
+                && self.windows[win].ctx.text_edit_focused()
+            {
+                match key {
+                    egui::Key::C => self.push(win, Event::Copy),
+                    egui::Key::X => self.push(win, Event::Cut),
+                    egui::Key::V => desk.paste_text(),
+                    _ => {}
+                }
+            }
         }
         if let Some(text) = pressed.text {
             self.push(win, Event::Text(text));
+        }
+    }
+
+    /// Copiar, pegar y arrastrar, entre la aplicación y el escritorio.
+    fn serve(&mut self, app: &mut dyn App, qh: &QueueHandle<Self>) -> Result<()> {
+        let (Some(desk), Some(clipboard)) = (&mut self.desk, app.clipboard()) else { return Ok(()) };
+        let (text, fresh) = desk.serve(clipboard, self.serial, qh);
+        let drag = clipboard.take_drag();
+        let win = self.keyboard_win;
+        self.app_events.extend(text.map(|event| (win, event)));
+        if fresh {
+            let now = Instant::now();
+            self.windows.iter_mut().for_each(|w| w.repaint_at = Some(now));
+        }
+        drag.map_or(Ok(()), |drag| self.start_drag(drag, qh))
+    }
+
+    fn start_drag(&mut self, drag: Drag, qh: &QueueHandle<Self>) -> Result<()> {
+        let win = self.pointer_win;
+        // Si ya se ha soltado el botón, no hay nada que arrastrar.
+        let (Some(desk), Some(press)) = (&self.desk, self.press.take()) else { return Ok(()) };
+        let scale = self.windows[win].scale.ceil().max(1.0);
+        let size = ((drag.size.x * scale) as usize, (drag.size.y * scale) as usize);
+        let mut buffer = Buffer::new(&self.shm, qh, size, self.native_rgba, (win, 0))?;
+        let ctx = egui::Context::default();
+        crate::dark_theme(&ctx);
+        let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, drag.size)), ..Default::default() };
+        if let Some(v) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            v.native_pixels_per_point = Some(scale);
+        }
+        let out = ctx.run_ui(input, |ui| (drag.paint)(ui));
+        let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+        let mut canvas = Canvas { width: size.0, height: size.1, pixels: buffer.pixels() };
+        Painter::default().paint(&mut canvas, &prims, out.textures_delta, scale);
+        if !self.native_rgba {
+            swap_red_blue(canvas.pixels);
+        }
+
+        // No es ninguna de las ventanas: lo que se avise de ella no cuenta.
+        let icon = self.compositor.create_surface(qh, usize::MAX);
+        let source = desk.drag(&drag, &self.windows[win].surface, &icon, press, qh);
+        icon.set_buffer_scale(scale as i32);
+        icon.attach(Some(&buffer.proxy), 0, 0);
+        icon.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
+        icon.commit();
+        self.stop_dragging();
+        self.dragging = Some((source, icon, buffer));
+        // El compositor se queda con el ratón: nadie más dirá que se ha soltado.
+        let (pos, modifiers) = (self.pointer_pos, self.modifiers());
+        self.push(win, Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers });
+        self.push(win, Event::PointerGone);
+        Ok(())
+    }
+
+    pub fn end_drag(&mut self, source: &WlDataSource) {
+        if self.dragging.as_ref().is_some_and(|(s, ..)| s == source) {
+            self.stop_dragging();
+        }
+    }
+
+    fn stop_dragging(&mut self) {
+        if let Some((source, icon, _)) = self.dragging.take() {
+            source.destroy();
+            icon.destroy();
         }
     }
 
@@ -583,6 +719,13 @@ impl State {
             v.native_pixels_per_point = Some(w.scale);
         }
         let out = w.ctx.run_ui(input, |ui| app.ui(win, ui));
+        if let Some(desk) = &mut self.desk {
+            for command in &out.platform_output.commands {
+                if let egui::OutputCommand::CopyText(text) = command {
+                    desk.copy_text(text, self.serial, qh);
+                }
+            }
+        }
         let delay = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX);
         w.repaint_at = Instant::now().checked_add(delay).filter(|_| delay < Duration::from_secs(3600));
         let same = !w.dirty && !w.opaque && out.textures_delta.is_empty() && out.shapes == w.shapes;
@@ -612,10 +755,7 @@ impl State {
         if !self.native_rgba {
             for y in painted[1]..painted[3] {
                 let row = y as usize * size.0;
-                for p in &mut canvas.pixels[row + painted[0] as usize..row + painted[2] as usize] {
-                    let [r, g, b, a] = p.to_array();
-                    *p = Color32::from_rgba_premultiplied(b, g, r, a);
-                }
+                swap_red_blue(&mut canvas.pixels[row + painted[0] as usize..row + painted[2] as usize]);
             }
         }
         buffer.painted = painted;
@@ -675,6 +815,13 @@ impl State {
 
     fn window_of(&self, surface: &WlSurface) -> usize {
         self.windows.iter().position(|w| &w.surface == surface).unwrap_or(0)
+    }
+}
+
+fn swap_red_blue(pixels: &mut [Color32]) {
+    for p in pixels {
+        let [r, g, b, a] = p.to_array();
+        *p = Color32::from_rgba_premultiplied(b, g, r, a);
     }
 }
 
@@ -826,7 +973,7 @@ impl Dispatch<XdgToplevel, usize> for State {
             xdg_toplevel::Event::Configure { width, height, .. } if width > 0 && height > 0 => {
                 st.windows[*win].size = (width as u32, height as u32);
             }
-            xdg_toplevel::Event::Close => st.closed = true,
+            xdg_toplevel::Event::Close => st.close_asked = true,
             _ => {}
         }
     }
@@ -855,10 +1002,16 @@ impl Dispatch<WlKeyboard, ()> for State {
             wl_keyboard::Event::Enter { surface, .. } => {
                 st.keyboard_win = st.window_of(&surface);
                 st.keyboard_focus = true;
+                st.push(st.keyboard_win, Event::WindowFocused(true));
             }
             wl_keyboard::Event::Leave { .. } => {
                 st.repeat = None;
                 st.keyboard_focus = false;
+                // Sin el teclado no se sabe cuándo se sueltan.
+                if let Some(kb) = &mut st.keyboard {
+                    kb.update_modifiers(0, 0, 0, 0);
+                    st.push(st.keyboard_win, Event::ModifiersChanged(Default::default()));
+                }
             }
             wl_keyboard::Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
                 if let Some(kb) = &mut st.keyboard {
@@ -868,7 +1021,8 @@ impl Dispatch<WlKeyboard, ()> for State {
                 }
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => st.repeat_info = (rate, delay),
-            wl_keyboard::Event::Key { key: code, state: WEnum::Value(state), .. } => {
+            wl_keyboard::Event::Key { serial, key: code, state: WEnum::Value(state), .. } => {
+                st.serial = serial;
                 // No pasar la combinación a compose, la repetición o los
                 // controles de egui (en particular, Esc no cierra la ventana).
                 if let Some(win) = st.detecting {
@@ -916,17 +1070,25 @@ impl Dispatch<WlPointer, ()> for State {
                 st.pointer_pos = pos2(surface_x as f32, surface_y as f32);
                 st.push(st.pointer_win, Event::PointerMoved(st.pointer_pos));
             }
-            wl_pointer::Event::Button { button, state: WEnum::Value(state), .. } => {
+            wl_pointer::Event::Button { serial, button, state: WEnum::Value(state), .. } => {
+                st.serial = serial;
                 let button = match button {
                     0x110 => egui::PointerButton::Primary,
                     0x111 => egui::PointerButton::Secondary,
                     0x112 => egui::PointerButton::Middle,
+                    // Atrás y adelante; según el ratón, llegan con un código u otro.
+                    0x113 | 0x116 => egui::PointerButton::Extra1,
+                    0x114 | 0x115 => egui::PointerButton::Extra2,
                     _ => return,
                 };
+                let pressed = state == wl_pointer::ButtonState::Pressed;
+                if button == egui::PointerButton::Primary {
+                    st.press = pressed.then_some(serial);
+                }
                 let event = Event::PointerButton {
                     pos: st.pointer_pos,
                     button,
-                    pressed: state == wl_pointer::ButtonState::Pressed,
+                    pressed,
                     modifiers: st.modifiers(),
                 };
                 st.push(st.pointer_win, event);

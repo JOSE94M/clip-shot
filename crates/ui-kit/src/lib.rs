@@ -2,13 +2,24 @@
 //! compartida y egui pintado por software. Sin GPU, sin toolkit y sin bucle
 //! oculto: el proceso vive lo que vive la ventana.
 
+// Solo donde hay que hablar con C o compartir memoria con el compositor.
+#![deny(unsafe_code)]
+
+mod clipboard;
 pub mod icons;
+#[allow(unsafe_code)]
 mod keyboard;
+#[allow(unsafe_code)]
+mod memory;
 mod raster;
+#[allow(unsafe_code)]
 mod shortcut;
+#[allow(unsafe_code)]
 mod window;
 
+pub use clipboard::{Act, Answer, Clipboard, Drag, Format, Over};
 pub use egui;
+pub use memory::save_memory;
 pub use raster::{Canvas, Painter};
 pub use shortcut::ShortcutEditor;
 pub use window::{App, OutputInfo, Placement, run};

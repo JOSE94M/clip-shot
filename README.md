@@ -1,16 +1,18 @@
-# clip-rs, shot-rs y clock-rs
+# clip-rs, shot-rs, clock-rs y files-rs
 
-<img src="packaging/icons/clip-rs.svg" width="72" alt="clip-rs"> <img src="packaging/icons/shot-rs.svg" width="72" alt="shot-rs"> <img src="packaging/icons/clock-rs.svg" width="72" alt="clock-rs">
+<img src="packaging/icons/clip-rs.svg" width="72" alt="clip-rs"> <img src="packaging/icons/shot-rs.svg" width="72" alt="shot-rs"> <img src="packaging/icons/clock-rs.svg" width="72" alt="clock-rs"> <img src="packaging/icons/files-rs.svg" width="72" alt="files-rs">
 
-Historial del portapapeles, capturas con anotaciones y reloj con cuentas atrás y alarmas, nativos en Rust para Wayland (COSMIC, KDE, Hyprland, Sway). Sin GPU, WebView ni conexión a Internet.
+Historial del portapapeles, capturas con anotaciones, reloj con cuentas atrás y alarmas y gestor de archivos, nativos en Rust para Wayland (COSMIC, KDE, Hyprland, Sway). Sin GPU, WebView ni conexión a Internet.
 
 ## Instalar
 
 ```bash
 ./packaging/deb.sh
-sudo apt install ./dist/clip-rs_0.6.0_amd64.deb ./dist/shot-rs_0.6.0_amd64.deb ./dist/clock-rs_0.6.0_amd64.deb
+sudo apt install ./dist/clip-rs_0.6.0_amd64.deb ./dist/shot-rs_0.6.0_amd64.deb ./dist/clock-rs_0.6.0_amd64.deb ./dist/files-rs_0.6.0_amd64.deb
 clip-rs autostart on
 ```
+
+Para hacer solo uno: `./packaging/deb.sh files-rs`.
 
 En Arch o CachyOS: `cd packaging && makepkg -si`.
 
@@ -55,11 +57,22 @@ En otros escritorios, asigna estas órdenes en los ajustes de teclado.
 
 Los avisos suenan aunque la ventana esté cerrada: los lanza systemd con `clock-rs.timer`, que se crea en `~/.config/systemd/user` y se borra cuando no queda nada pendiente. De fábrica suenan durante un máximo de cinco minutos. clock-rs no despierta un equipo suspendido o apagado: avisa al volver y, si ya ha pasado el tiempo de sonido configurado, sin sonido.
 
+## Archivos
+
+`files-rs` abre la carpeta personal y `files-rs RUTA…` lo que se le diga, una pestaña por carpeta. Instalarlo no cambia quién abre las carpetas: eso se elige en Ajustes → Sistema o con `files-rs default on`, que también atiende «Mostrar en la carpeta» de otros programas desde la siguiente sesión. `files-rs default off` lo deja como estaba. Si se desinstala, las abre otra vez el de antes.
+
+Comprimir y extraer, las miniaturas de PDF y vídeo, los USB y las carpetas de red usan programas del sistema (7zip, poppler, ffmpeg, udisks2, GVfs). Si falta uno, lo demás funciona igual. No comprime ni extrae con contraseña.
+
+Ctrl y la rueda, o Ctrl y `+` o `-`, cambian el tamaño de los archivos entre el 80 y el 300 %, y Ctrl+0 vuelve al normal. Se recuerda para la próxima vez y también está en Ajustes → Vista.
+
+El ojo de la barra o Ctrl+H enseñan y esconden los archivos ocultos, también al buscar. Se recuerda para la próxima vez.
+
 ## Cómo está hecho
 
 - `crates/ui-kit`: ventana Wayland (`wl_shm`) y egui pintado por software.
 - `clip/`: `core` (tipos y configuración), `wayland` (data-control, app activa, pegado), `storage` (SQLite e imágenes por hash), `ipc` (socket), `ui`, `app`.
 - `shot/`: `capture` (ext-image-copy-capture → wlr-screencopy → portal), `editor` (escena vectorial), `export`, `config`, `ui`, `app`.
+- `files/`: `app` (ventana), `index` (buscador de todo el disco), `ops` (copiar, mover, papelera y deshacer).
 - `clock/`: `alerts` (tiempos y archivo), `schedule` (systemd), `window`, `ring` (aviso y sonido).
 
 El demonio de clip-rs no tiene interfaz: el proceso que lanza el atajo dibuja la ventana y termina al cerrarla. shot-rs no tiene demonio. Entrega las capturas a clip-rs por `$XDG_RUNTIME_DIR/clip-rs.sock`; si no está, un proceso propio sirve el portapapeles hasta que se copie otra cosa.
@@ -77,7 +90,7 @@ El demonio de clip-rs no tiene interfaz: el proceso que lanza el atajo dibuja la
 - No hay versión X11.
 - GNOME no permite gestores de portapapeles externos en Wayland: clip-rs no funciona ahí.
 - Elegir el atajo desde la app solo funciona en COSMIC: edita `~/.config/cosmic/com.system76.CosmicSettings.Shortcuts/v1/custom` y guarda la versión anterior en `com.system76.CosmicSettings.Shortcuts/custom.bak`, fuera de `v1`.
-- clock-rs necesita systemd.
+- clock-rs necesita systemd, y files-rs solo para «Mostrar en la carpeta».
 - La selección se limita a un monitor. `shot-rs window` solo funciona en COSMIC.
 
 ## Pruebas
