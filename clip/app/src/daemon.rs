@@ -19,7 +19,7 @@ use std::{
 pub struct Daemon {
     key: Key,
     store: Mutex<Store>,
-    config: Mutex<(Option<SystemTime>, Config)>,
+    config: Arc<LiveConfig>,
     clipboard: Box<dyn ClipboardBackend>,
     paused: AtomicBool,
     /// Conexión de la ventana abierta, si la hay.
@@ -42,17 +42,18 @@ pub fn run() -> Result<()> {
         }
     };
     let listener = clip_ipc::listen()?;
-    let config = Config::load()?;
+    let config = Arc::new(LiveConfig::open(Config::path())?);
     let key = keyring::history_key().context("no se puede leer la clave del llavero del sistema")?;
     let store = Store::open(&data_dir(), &key).with_context(|| {
         format!("no se puede abrir el historial; si has perdido el llavero, borra {}", data_dir().display())
     })?;
     let (tx, events) = mpsc::channel();
-    let clipboard = WaylandClipboard::start(config.max_item_mb * 1024 * 1024, tx)?;
+    let limits = config.clone();
+    let clipboard = WaylandClipboard::start(move || limits.get().max_item_mb.saturating_mul(1024 * 1024), tx)?;
     let daemon = Arc::new(Daemon {
         key,
         store: Mutex::new(store),
-        config: Mutex::new((modified(), config)),
+        config,
         clipboard: Box::new(clipboard),
         paused: AtomicBool::new(false),
         popup: Mutex::new(None),
@@ -88,25 +89,41 @@ fn trim() {
     unsafe { libc::malloc_trim(0) };
 }
 
-fn modified() -> Option<SystemTime> {
-    std::fs::metadata(Config::path()).and_then(|m| m.modified()).ok()
+type Stamp = (SystemTime, u64);
+struct LiveConfig {
+    path: std::path::PathBuf,
+    cached: Mutex<(Option<Stamp>, Arc<Config>)>,
+}
+fn modified(path: &std::path::Path) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.ino()))
 }
 
-impl Daemon {
+impl LiveConfig {
+    fn open(path: std::path::PathBuf) -> Result<Self> {
+        let stamp = modified(&path);
+        let config = Config::load_from(&path)?;
+        Ok(Self { path, cached: Mutex::new((stamp, Arc::new(config))) })
+    }
     /// Configuración al día: se relee si el archivo ha cambiado.
-    fn config(&self) -> Config {
-        let mut guard = self.config.lock().unwrap();
-        let stamp = modified();
+    fn get(&self) -> Arc<Config> {
+        let mut guard = self.cached.lock().unwrap();
+        let stamp = modified(&self.path);
         if stamp != guard.0 {
             guard.0 = stamp;
-            match Config::load() {
-                Ok(c) => guard.1 = c,
+            match Config::load_from(&self.path) {
+                Ok(c) => guard.1 = Arc::new(c),
                 Err(e) => eprintln!("se mantiene la configuración anterior: {e:#}"),
             }
         }
         guard.1.clone()
     }
-
+}
+impl Daemon {
+    fn config(&self) -> Arc<Config> {
+        self.config.get()
+    }
     pub fn paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
     }
@@ -218,9 +235,10 @@ impl Daemon {
                 let _ = open.shutdown(Shutdown::Both);
                 return Ok(self.status());
             }
+            // Antes de anotarla: si falla, no debe quedar una ventana fantasma.
+            clip_ipc::send(stream, &Reply { open: true, key: Some(self.key), ..self.status() })?;
             *popup = Some(stream.try_clone()?);
         }
-        clip_ipc::send(stream, &Reply { open: true, key: Some(self.key), ..self.status() })?;
         // La conexión vive lo que viva la ventana.
         stream.set_read_timeout(None)?;
         let _ = (&*stream).read(&mut [0]);
@@ -250,4 +268,18 @@ impl Daemon {
 fn same_socket(a: &UnixStream, b: &UnixStream) -> bool {
     use rustix::fs::fstat;
     matches!((fstat(a), fstat(b)), (Ok(x), Ok(y)) if x.st_ino == y.st_ino)
+}
+
+#[test]
+fn relee_limites_y_privacidad_sin_reiniciar() {
+    let path = std::env::temp_dir().join(format!("clip-live-{}.toml", std::process::id()));
+    std::fs::write(&path, "max_item_mb = 3").unwrap();
+    let live = LiveConfig::open(path.clone()).unwrap();
+    assert_eq!(live.get().max_item_mb, 3);
+    let next = Config { max_item_mb: 16, save_passwords: false, ..Config::default() };
+    ui_kit::write_config(&path, &next).unwrap();
+    assert_eq!(*live.get(), next);
+    std::fs::write(&path, "valor inválido").unwrap();
+    assert_eq!(*live.get(), next);
+    std::fs::remove_file(path).unwrap();
 }

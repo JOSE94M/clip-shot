@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Reloj (clock-rs)
+Comment=Cuentas atrás y alarmas
+Exec=/usr/bin/clock-rs
+Icon=clock-rs
+Categories=Utility;Clock;
+StartupWMClass=clock-rs

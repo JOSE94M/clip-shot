@@ -1,0 +1,16 @@
+[package]
+name = "clock-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+toml.workspace = true
+anyhow.workspace = true
+ui-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+image.workspace = true

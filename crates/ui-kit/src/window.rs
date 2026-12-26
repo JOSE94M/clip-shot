@@ -2,6 +2,7 @@
 
 use crate::{
     keyboard::Keyboard,
+    shortcut::{Shortcut, ShortcutEditor},
     raster::{Canvas, Painter},
 };
 use anyhow::{Context as _, Result, bail};
@@ -34,6 +35,10 @@ use wayland_client::{
 };
 use wayland_protocols::{
     wp::{
+        keyboard_shortcuts_inhibit::zv1::client::{
+            zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1 as InhibitManager,
+            zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1 as Inhibitor,
+        },
         cursor_shape::v1::client::{
             wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
             wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
@@ -60,6 +65,14 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
     zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
 };
+
+/// Pausa tras un fotograma que no ha cambiado nada. El compositor no marca el
+/// ritmo de lo que no se pinta, y un ratón puede avisar 1000 veces por segundo.
+const UNCHANGED_PAUSE: Duration = Duration::from_millis(8);
+
+/// Fotogramas iguales que se pintan tras cada cambio antes de empezar a
+/// saltárselos: sin ellos, COSMIC no llega a mostrar la ventana de ajustes.
+const SETTLE_FRAMES: u8 = 2;
 
 /// Dónde y cómo se abre la interfaz.
 #[derive(Clone, Debug)]
@@ -89,6 +102,9 @@ pub trait App {
         false
     }
     fn ui(&mut self, win: usize, ui: &mut egui::Ui);
+    fn shortcut_editor(&mut self, _win: usize) -> Option<&mut ShortcutEditor> {
+        None
+    }
     fn finished(&self) -> bool;
     /// Posición de una ventana `Floating`, en puntos.
     fn position(&self) -> (i32, i32) {
@@ -125,7 +141,7 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
         native_rgba: false,
         outputs,
         windows: Vec::new(),
-        _seat: globals.bind::<WlSeat, _, _>(&qh, 1..=9, ()).ok(),
+        seat: globals.bind::<WlSeat, _, _>(&qh, 1..=9, ()).ok(),
         shapes,
         shape_device: None,
         pointer: None,
@@ -133,6 +149,10 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
         pointer_win: 0,
         pointer_pos: Pos2::ZERO,
         cursor: None,
+        inhibit_manager: globals.bind(&qh, 1..=1, ()).ok(),
+        inhibitor: None,
+        detecting: None,
+        captured: None,
         keyboard: None,
         keyboard_win: 0,
         keyboard_focus: false,
@@ -227,6 +247,10 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
             dirty: true,
             waiting_frame: false,
             repaint_at: None,
+            paused_until: st.start,
+            opaque: false,
+            shapes: Vec::new(),
+            settled: 0,
             events: Vec::new(),
             buffers: [None, None],
             on_screen: EMPTY,
@@ -245,7 +269,37 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
             );
             st.move_floating(win, app.position());
             if st.windows[win].wants_frame(now) {
+                if let Some(editor) = app.shortcut_editor(win) {
+                    if editor.extra_keys.is_none() && let Some(kb) = &st.keyboard {
+                        editor.add_keys(kb.shortcut_keys());
+                    }
+                    if st.detecting == Some(win) && let Some(shortcut) = st.captured.take() {
+                        editor.detected(shortcut);
+                    }
+                }
+                let colors = crate::palette();
                 st.draw(win, app, &qh)?;
+                if crate::palette() != colors {
+                    // Cada salida tiene su propio contexto. También hay que
+                    // invalidar las que no recibieron el evento del selector.
+                    for w in &mut st.windows {
+                        crate::dark_theme(&w.ctx);
+                        w.dirty = true;
+                        w.settled = 0;
+                        w.paused_until = now;
+                        w.repaint_at = Some(now);
+                    }
+                }
+                let detecting = app.shortcut_editor(win).is_some_and(|editor| editor.detecting);
+                if detecting && st.detecting.is_none() {
+                    st.repeat = None;
+                    st.detecting = Some(win);
+                    if let (Some(manager), Some(seat)) = (&st.inhibit_manager, &st.seat) {
+                        st.inhibitor = Some(manager.inhibit_shortcuts(&st.windows[win].surface, seat, &qh, ()));
+                    }
+                } else if !detecting && st.detecting == Some(win) {
+                    st.stop_detection();
+                }
                 if debug && std::mem::take(&mut first) {
                     eprintln!("primer fotograma: {:.1} ms", st.start.elapsed().as_secs_f64() * 1e3);
                 }
@@ -288,6 +342,7 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
         queue.dispatch_pending(&mut st)?;
     }
 
+    st.stop_detection();
     for w in &st.windows {
         match &w.role {
             Role::Layer(l) => l.destroy(),
@@ -340,6 +395,13 @@ struct Window {
     dirty: bool,
     waiting_frame: bool,
     repaint_at: Option<Instant>,
+    paused_until: Instant,
+    /// Si la aplicación pinta su propio fondo, que puede cambiar sin avisar.
+    opaque: bool,
+    /// Lo que se ve ahora, para no repintar lo mismo.
+    shapes: Vec<egui::epaint::ClippedShape>,
+    /// Fotogramas iguales pintados desde el último cambio.
+    settled: u8,
     events: Vec<Event>,
     buffers: [Option<Buffer>; 2],
     on_screen: PxRect,
@@ -355,8 +417,18 @@ impl Window {
     fn wants_frame(&self, now: Instant) -> bool {
         self.configured
             && !self.waiting_frame
-            && (self.dirty || !self.events.is_empty() || self.repaint_at.is_some_and(|t| t <= now))
-            && self.buffers.iter().any(|b| b.as_ref().is_none_or(|b| !b.busy))
+            && (self.dirty || self.next_frame(now).is_some_and(|t| t <= now))
+            && self.has_free_buffer()
+    }
+
+    /// Cuándo toca el siguiente fotograma, salvo que haya que pintarlo ya.
+    fn next_frame(&self, now: Instant) -> Option<Instant> {
+        let due = if self.events.is_empty() { self.repaint_at } else { Some(now) };
+        due.map(|t| t.max(self.paused_until))
+    }
+
+    fn has_free_buffer(&self) -> bool {
+        self.buffers.iter().any(|b| b.as_ref().is_none_or(|b| !b.busy))
     }
 }
 
@@ -412,7 +484,7 @@ struct State {
     native_rgba: bool,
     outputs: Vec<(WlOutput, OutputInfo)>,
     windows: Vec<Window>,
-    _seat: Option<WlSeat>,
+    seat: Option<WlSeat>,
     shapes: Option<WpCursorShapeManagerV1>,
     shape_device: Option<WpCursorShapeDeviceV1>,
     pointer: Option<WlPointer>,
@@ -420,6 +492,10 @@ struct State {
     pointer_win: usize,
     pointer_pos: Pos2,
     cursor: Option<Shape>,
+    inhibit_manager: Option<InhibitManager>,
+    inhibitor: Option<Inhibitor>,
+    detecting: Option<usize>,
+    captured: Option<Shortcut>,
     keyboard: Option<Keyboard>,
     keyboard_win: usize,
     keyboard_focus: bool,
@@ -440,8 +516,20 @@ impl State {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        let repaint = self.windows.iter().filter(|w| !w.waiting_frame).filter_map(|w| w.repaint_at).min();
+        // Si aún no se puede pintar, ya despertará el compositor: un plazo
+        // vencido aquí haría girar el bucle sin descanso.
+        let ready = self.windows.iter().filter(|w| !w.waiting_frame && w.has_free_buffer());
+        let now = Instant::now();
+        let repaint = ready.filter_map(|w| w.next_frame(now)).min();
         [repaint, self.repeat.as_ref().map(|r| r.at)].into_iter().flatten().min()
+    }
+
+    fn stop_detection(&mut self) {
+        self.detecting = None;
+        self.captured = None;
+        if let Some(inhibitor) = self.inhibitor.take() {
+            inhibitor.destroy();
+        }
     }
 
     fn fire_repeat(&mut self, now: Instant) {
@@ -495,14 +583,26 @@ impl State {
             v.native_pixels_per_point = Some(w.scale);
         }
         let out = w.ctx.run_ui(input, |ui| app.ui(win, ui));
+        let delay = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX);
+        w.repaint_at = Instant::now().checked_add(delay).filter(|_| delay < Duration::from_secs(3600));
+        let same = !w.dirty && !w.opaque && out.textures_delta.is_empty() && out.shapes == w.shapes;
+        if same && w.settled >= SETTLE_FRAMES {
+            w.paused_until = Instant::now() + UNCHANGED_PAUSE;
+            if win == self.pointer_win {
+                self.set_cursor(out.platform_output.cursor_icon);
+            }
+            return Ok(());
+        }
+        w.settled = if same { w.settled + 1 } else { 0 };
+        w.shapes.clone_from(&out.shapes);
         let prims = w.ctx.tessellate(out.shapes, out.pixels_per_point);
 
         let previous = buffer.painted;
         let mut canvas = Canvas { width: size.0, height: size.1, pixels: buffer.pixels() };
         let full = [0, 0, size.0 as i32, size.1 as i32];
-        let opaque = app.background(win, &mut canvas, w.scale);
-        let painted = if opaque { full } else { bounds(&prims, w.scale, full) };
-        if !opaque && previous[0] < previous[2] {
+        w.opaque = app.background(win, &mut canvas, w.scale);
+        let painted = if w.opaque { full } else { bounds(&prims, w.scale, full) };
+        if !w.opaque && previous[0] < previous[2] {
             for y in previous[1]..previous[3] {
                 let row = y as usize * size.0;
                 canvas.pixels[row + previous[0] as usize..row + previous[2] as usize].fill(Color32::TRANSPARENT);
@@ -536,8 +636,6 @@ impl State {
         w.waiting_frame = true;
         w.dirty = false;
 
-        let delay = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX);
-        w.repaint_at = Instant::now().checked_add(delay).filter(|_| delay < Duration::from_secs(3600));
         if win == self.pointer_win {
             self.set_cursor(out.platform_output.cursor_icon);
         }
@@ -771,6 +869,15 @@ impl Dispatch<WlKeyboard, ()> for State {
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => st.repeat_info = (rate, delay),
             wl_keyboard::Event::Key { key: code, state: WEnum::Value(state), .. } => {
+                // No pasar la combinación a compose, la repetición o los
+                // controles de egui (en particular, Esc no cierra la ventana).
+                if let Some(win) = st.detecting {
+                    if state == wl_keyboard::KeyState::Pressed && st.captured.is_none() {
+                        st.captured = st.keyboard.as_ref().and_then(|kb| kb.shortcut(code));
+                        st.windows[win].dirty = true;
+                    }
+                    return;
+                }
                 if state == wl_keyboard::KeyState::Pressed {
                     st.key_down(code, false);
                     if st.repeat_info.0 > 0 && st.keyboard.as_ref().is_some_and(|k| k.repeats(code)) {
@@ -851,3 +958,6 @@ delegate_noop!(State: WpViewport);
 delegate_noop!(State: ZwlrLayerShellV1);
 delegate_noop!(State: ZxdgDecorationManagerV1);
 delegate_noop!(State: ignore ZxdgToplevelDecorationV1);
+
+delegate_noop!(State: InhibitManager);
+delegate_noop!(State: ignore Inhibitor);

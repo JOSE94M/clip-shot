@@ -1,5 +1,5 @@
 #!/bin/bash
-# Crea dist/clip-rs_*.deb y dist/shot-rs_*.deb. No necesita sudo.
+# Crea los paquetes de clip-rs, shot-rs y clock-rs en dist/. No necesita sudo.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
@@ -33,3 +33,4 @@ CONTROL
 
 package clip-rs "Historial del portapapeles nativo para Wayland" "gnome-keyring | kwalletmanager, shot-rs"
 package shot-rs "Capturas de pantalla con anotaciones para Wayland" "clip-rs, xdg-utils"
+package clock-rs "Cuentas atrás y alarmas para Wayland" "sound-theme-freedesktop, pipewire-bin | pulseaudio-utils"

@@ -22,14 +22,29 @@ pub enum Request {
     /// Abre la ventana (la dibuja quien llama) o cierra la que haya.
     Toggle,
     /// Guarda una imagen y la pone en el portapapeles. Siguen `len` bytes.
-    Push { mime: String, source: String, len: u64 },
+    Push {
+        mime: String,
+        source: String,
+        len: u64,
+    },
     /// Pone una entrada en el portapapeles y, opcionalmente, la pega.
-    Activate { id: i64, plain: bool, paste: bool },
-    Pin { id: i64, pinned: bool },
-    Delete { id: i64 },
+    Activate {
+        id: i64,
+        plain: bool,
+        paste: bool,
+    },
+    Pin {
+        id: i64,
+        pinned: bool,
+    },
+    Delete {
+        id: i64,
+    },
     Clear,
     /// Sin valor: alterna.
-    Pause { paused: Option<bool> },
+    Pause {
+        paused: Option<bool>,
+    },
     Status,
 }
 
@@ -77,7 +92,7 @@ pub fn connect() -> Result<UnixStream> {
     Ok(s)
 }
 
-pub fn send<T: Serialize>(mut s: &UnixStream, msg: &T) -> Result<()> {
+pub fn send<T: Serialize>(mut s: impl Write, msg: &T) -> Result<()> {
     let mut line = serde_json::to_vec(msg)?;
     line.push(b'\n');
     s.write_all(&line)?;
@@ -85,7 +100,7 @@ pub fn send<T: Serialize>(mut s: &UnixStream, msg: &T) -> Result<()> {
 }
 
 /// Lee una línea sin consumir lo que venga detrás.
-pub fn recv<T: DeserializeOwned>(mut s: &UnixStream) -> Result<T> {
+pub fn recv<T: DeserializeOwned>(mut s: impl Read) -> Result<T> {
     let mut line = Vec::new();
     let mut byte = [0];
     loop {
@@ -132,22 +147,24 @@ mod tests {
 
     #[test]
     fn la_linea_no_se_come_los_bytes_que_siguen() {
-        let (a, b) = UnixStream::pair().unwrap();
+        let mut a = Vec::new();
         let req = Request::Push { mime: "image/png".into(), source: "shot-rs".into(), len: 3 };
-        send(&a, &req).unwrap();
-        (&a).write_all(&[1, b'\n', 3]).unwrap();
-        assert_eq!(recv::<Request>(&b).unwrap(), req);
+        send(&mut a, &req).unwrap();
+        a.write_all(&[1, b'\n', 3]).unwrap();
+        let mut b = a.as_slice();
+        assert_eq!(recv::<Request>(&mut b).unwrap(), req);
         let mut rest = [0; 3];
-        (&b).read_exact(&mut rest).unwrap();
+        b.read_exact(&mut rest).unwrap();
         assert_eq!(rest, [1, b'\n', 3]);
     }
 
     #[test]
     fn rechaza_basura_y_lineas_infinitas() {
-        let (a, b) = UnixStream::pair().unwrap();
-        (&a).write_all(b"{\"cmd\":\"formatear\"}\n").unwrap();
-        assert!(recv::<Request>(&b).is_err());
-        (&a).write_all(&vec![b'x'; MAX_LINE + 10]).unwrap();
-        assert!(recv::<Request>(&b).is_err());
+        let mut a = Vec::new();
+        a.write_all(b"{\"cmd\":\"formatear\"}\n").unwrap();
+        assert!(recv::<Request>(a.as_slice()).is_err());
+        a.clear();
+        a.write_all(&vec![b'x'; MAX_LINE + 10]).unwrap();
+        assert!(recv::<Request>(a.as_slice()).unwrap_err().to_string().contains("demasiado largo"));
     }
 }

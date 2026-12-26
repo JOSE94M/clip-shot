@@ -1,6 +1,7 @@
+use ui_kit::palette;
 use crate::Shot;
 use ui_kit::{
-    ACCENT, App, Canvas,
+    App, Canvas,
     egui::{self, Color32, CursorIcon, Event, Key, PointerButton, Pos2, Stroke, StrokeKind},
 };
 
@@ -39,27 +40,28 @@ impl App for Pin {
     }
 
     fn ui(&mut self, _win: usize, ui: &mut egui::Ui) {
+        let mut moved = None;
         for e in ui.input(|i| i.events.clone()) {
             match e {
                 Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } => {
                     self.grab = pressed.then_some(pos);
                 }
-                Event::PointerMoved(q) => {
-                    if let Some(g) = self.grab {
-                        // Las coordenadas son relativas a la propia ventana.
-                        let d = q - g;
-                        self.pos = (self.pos.0 + d.x.round() as i32, self.pos.1 + d.y.round() as i32);
-                    }
-                }
+                Event::PointerMoved(q) => moved = Some(q),
                 Event::PointerButton { button: PointerButton::Secondary, pressed: true, .. }
                 | Event::Key { key: Key::Escape, pressed: true, .. } => self.done = true,
                 _ => {}
             }
         }
+        // Las coordenadas son relativas a la ventana, que no se mueve hasta el
+        // siguiente fotograma: sumar cada movimiento la haría adelantarse.
+        if let (Some(g), Some(q)) = (self.grab, moved) {
+            let d = q - g;
+            self.pos = (self.pos.0 + d.x.round() as i32, self.pos.1 + d.y.round() as i32);
+        }
         self.done |= ui.input(|i| i.pointer.button_double_clicked(PointerButton::Primary));
         let icon = if self.grab.is_some() { CursorIcon::Grabbing } else { CursorIcon::Grab };
         ui.ctx().set_cursor_icon(icon);
-        ui.painter().rect_stroke(ui.ctx().content_rect(), 0.0, Stroke::new(1.0, ACCENT), StrokeKind::Inside);
+        ui.painter().rect_stroke(ui.ctx().content_rect(), 0.0, Stroke::new(1.0, palette().accent), StrokeKind::Inside);
     }
 
     fn finished(&self) -> bool {

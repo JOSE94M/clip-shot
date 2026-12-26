@@ -129,8 +129,10 @@ fn draw_triangle(canvas: &mut Canvas, v: &[Vertex; 3], clip: Clip, tex: &Texture
         return;
     }
 
-    let flat = v[0].color == v[1].color && v[1].color == v[2].color && v[0].uv == v[1].uv && v[1].uv == v[2].uv;
-    let flat_color = flat.then(|| tint(sample(tex, v[0].uv.x, v[0].uv.y, false), v[0].color));
+    let uniform = v[0].color == v[1].color && v[1].color == v[2].color;
+    // Los rellenos y los bordes suavizados apuntan siempre al mismo punto.
+    let texel = (v[0].uv == v[1].uv && v[1].uv == v[2].uv).then(|| sample(tex, v[0].uv.x, v[0].uv.y, false));
+    let flat_color = texel.filter(|_| uniform).map(|t| tint(t, v[0].color));
 
     // Atributos como planos f(x, y) = base + dx·x + dy·y.
     let plane = |f: [f32; 3]| {
@@ -148,7 +150,6 @@ fn draw_triangle(canvas: &mut Canvas, v: &[Vertex; 3], clip: Clip, tex: &Texture
         ch(2),
         ch(3),
     ];
-    let uniform = v[0].color == v[1].color && v[1].color == v[2].color;
 
     for y in y0..y1 {
         let cy = y as f32 + 0.5;
@@ -189,7 +190,7 @@ fn draw_triangle(canvas: &mut Canvas, v: &[Vertex; 3], clip: Clip, tex: &Texture
             } else {
                 Color32::from_rgba_premultiplied(val[2] as u8, val[3] as u8, val[4] as u8, val[5] as u8)
             };
-            blend(d, tint(sample(tex, val[0], val[1], smooth), color));
+            blend(d, tint(texel.unwrap_or_else(|| sample(tex, val[0], val[1], smooth)), color));
             for (value, (_, dx, _)) in val.iter_mut().zip(&attrs) {
                 *value += dx;
             }
@@ -217,13 +218,25 @@ fn sample(tex: &Texture, u: f32, v: f32, smooth: bool) -> Color32 {
     if !smooth {
         return at(x as i32, y as i32);
     }
-    let (x, y) = (x - 0.5, y - 0.5);
-    let (fx, fy) = (x - x.floor(), y - y.floor());
-    let (x, y) = (x.floor() as i32, y.floor() as i32);
-    let p = [at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1)].map(|c| c.to_array());
-    let w = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy];
-    let mix = |i: usize| (0..4).map(|k| p[k][i] as f32 * w[k]).sum::<f32>().round() as u8;
-    Color32::from_rgba_premultiplied(mix(0), mix(1), mix(2), mix(3))
+    // Coma fija con 8 bits de fracción: por debajo no se aprecia.
+    let (x, y) = (((x - 0.5) * 256.0).floor() as i32, ((y - 0.5) * 256.0).floor() as i32);
+    let (fx, fy) = ((x & 255) as u32, (y & 255) as u32);
+    let (x, y) = (x >> 8, y >> 8);
+    let top = lerp(at(x, y), at(x + 1, y), fx);
+    let bottom = lerp(at(x, y + 1), at(x + 1, y + 1), fx);
+    lerp(top, bottom, fy)
+}
+
+/// Mezcla los cuatro canales, de dos en dos. `t` va de 0 a 255 (sobre 256).
+#[inline]
+fn lerp(a: Color32, b: Color32, t: u32) -> Color32 {
+    const MASK: u32 = 0x00ff_00ff;
+    const HALF: u32 = 0x0080_0080;
+    let (a, b) = (u32::from_le_bytes(a.to_array()), u32::from_le_bytes(b.to_array()));
+    let even = ((a & MASK) * (256 - t) + (b & MASK) * t + HALF) >> 8 & MASK;
+    let odd = (a >> 8 & MASK) * (256 - t) + (b >> 8 & MASK) * t + HALF & !MASK;
+    let [r, g, b, a] = (even | odd).to_le_bytes();
+    Color32::from_rgba_premultiplied(r, g, b, a)
 }
 
 #[cfg(test)]
@@ -242,6 +255,13 @@ mod tests {
         let prim = ClippedPrimitive { clip_rect: Rect::EVERYTHING, primitive: Primitive::Mesh(mesh) };
         painter.paint(&mut Canvas { width: size, height: size, pixels: &mut pixels }, &[prim], delta, 1.0);
         pixels
+    }
+
+    #[test]
+    fn la_mezcla_no_desborda_ni_cruza_canales() {
+        let (a, b) = (Color32::from_rgba_premultiplied(255, 0, 255, 255), Color32::from_rgba_premultiplied(255, 200, 0, 255));
+        assert_eq!((lerp(a, b, 0), lerp(a, a, 255)), (a, a));
+        assert_eq!(lerp(a, b, 128).to_array(), [255, 100, 128, 255]);
     }
 
     #[test]

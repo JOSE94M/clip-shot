@@ -52,7 +52,7 @@ enum Job {
 impl WaylandClipboard {
     /// Conecta y empieza a vigilar. Los eventos llegan por `events`; si el
     /// canal se cierra, el compositor ha terminado.
-    pub fn start(max_item: u64, events: mpsc::Sender<ClipEvent>) -> Result<Self> {
+    pub fn start(max_item: impl Fn() -> u64 + Send + 'static, events: mpsc::Sender<ClipEvent>) -> Result<Self> {
         let conn = Connection::connect_to_env().context("no hay una sesión Wayland accesible")?;
         let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
         let qh = queue.handle();
@@ -87,7 +87,7 @@ impl WaylandClipboard {
                 let event = match job {
                     Job::Cleared => ClipEvent::Cleared,
                     Job::Read { offer, mimes, app } => {
-                        let clip = data_control::read_offer(&reader, &offer, &mimes, max_item);
+                        let clip = data_control::read_offer(&reader, &offer, &mimes, max_item());
                         offer.destroy();
                         let _ = reader.flush();
                         clip.map_or(ClipEvent::Ignored, |(clip, secret)| ClipEvent::Copied { clip, app, secret })

@@ -1,9 +1,10 @@
 //! Barra flotante del editor.
 
+use ui_kit::palette;
 use crate::overlay::{Overlay, Request};
 use shot_editor::Tool;
 use ui_kit::{
-    ACCENT, BG, TEXT,
+
     egui::{self, Color32, Key, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, pos2, vec2},
 };
 
@@ -60,7 +61,7 @@ pub(crate) fn show(app: &mut Overlay, ui: &mut egui::Ui, sel: Rect) -> bool {
     let rect = place(sel, ui.ctx().content_rect());
     let area = egui::Area::new(egui::Id::unique("barra")).fixed_pos(rect.min).order(egui::Order::Foreground);
     area.show(ui.ctx(), |ui| {
-        ui.painter().rect(rect, 10.0, BG, Stroke::new(1.0, Color32::from_rgb(66, 69, 80)), StrokeKind::Inside);
+        ui.painter().rect(rect, 10.0, palette().bg, Stroke::new(1.0, palette().border), StrokeKind::Inside);
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(7.0)));
         inner.spacing_mut().item_spacing = vec2(2.0, 3.0);
         inner.horizontal(|ui| {
@@ -134,6 +135,12 @@ fn options(app: &mut Overlay, ui: &mut egui::Ui) {
         }
         _ => {}
     }
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if ui_kit::settings::gear(ui).clicked() {
+            app.settings = Some(crate::Settings::new(shot_config::Config::load().unwrap_or_default()));
+            ui.ctx().request_repaint();
+        }
+    });
     if app.style != before {
         app.restyle();
     }
@@ -178,7 +185,7 @@ fn size_field(app: &mut Overlay, ui: &mut egui::Ui) {
     let (up, down) = rect.split_top_bottom_at_fraction(0.5);
     for (r, dir, tip) in [(up, 1.0, "Más grande"), (down, -1.0, "Más pequeño")] {
         let resp = ui.interact(r, id.with(tip), Sense::click()).on_hover_text(tip);
-        let color = if resp.hovered() { ACCENT } else { TEXT };
+        let color = if resp.hovered() { palette().accent } else { palette().text };
         let (c, h) = (r.center(), 3.0 * dir);
         let points = vec![c + vec2(-4.5, h / 2.0), c + vec2(0.0, -h), c + vec2(4.5, h / 2.0)];
         ui.painter().add(Shape::line(points, Stroke::new(1.8, color)));
@@ -196,12 +203,12 @@ fn button(ui: &mut egui::Ui, name: &str, on: bool, enabled: bool, icon: impl FnO
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(BUTTON, BUTTON), sense);
     let fill = match (on, enabled && resp.hovered()) {
-        (true, _) => ACCENT.gamma_multiply(0.45),
-        (_, true) => Color32::from_rgb(58, 61, 71),
+        (true, _) => palette().accent,
+        (_, true) => palette().hover,
         _ => Color32::TRANSPARENT,
     };
     ui.painter().rect_filled(rect, 6.0, fill);
-    let color = if enabled { TEXT } else { Color32::from_gray(90) };
+    let color = if on { palette().on_accent } else if enabled { palette().text } else { palette().border };
     icon(ui.painter(), rect.shrink(8.0), color);
     resp.on_hover_text(name)
 }

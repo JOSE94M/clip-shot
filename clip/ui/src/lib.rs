@@ -1,5 +1,6 @@
 //! Ventana emergente del historial.
 
+mod settings;
 use clip_core::Kind;
 use clip_storage::{Entry, Store};
 use nucleo_matcher::{
@@ -10,15 +11,26 @@ use std::{
     collections::{HashMap, HashSet},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use ui_kit::palette;
 use ui_kit::{
-    ACCENT, App, BG, MUTED, ShortcutEditor, TEXT,
-    egui::{self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, TextureHandle, pos2, vec2},
+    App, ShortcutEditor,
+    egui::{
+        self, Align2, Color32, FontId, Key, Modifiers, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle,
+        epaint::RectShape, pos2, vec2,
+    },
+    icons::{self, Icon},
 };
 
 const SIZE: egui::Vec2 = vec2(460.0, 580.0);
-const ROW: f32 = 58.0;
-const ROW_IMAGE: f32 = 84.0;
-const ROW_IMAGE_SELECTED: f32 = 210.0;
+/// Alto de cada fila, con la separación incluida.
+const ROW: f32 = 62.0;
+const ROW_IMAGE: f32 = 86.0;
+const ROW_IMAGE_SELECTED: f32 = 214.0;
+const GAP: f32 = 6.0;
+/// Lado de los botones de cada fila.
+const BUTTON: f32 = 28.0;
+/// Miniaturas en memoria a partir de las que se sueltan las que no se ven.
+const MAX_THUMBS: usize = 32;
 /// Espera máxima a que el compositor diga dónde está el cursor. COSMIC tarda
 /// unos 150 ms si el ratón está quieto.
 const CURSOR_WAIT: Duration = Duration::from_millis(220);
@@ -26,7 +38,7 @@ const CURSOR_WAIT: Duration = Duration::from_millis(220);
 /// Lo que la ventana pide al demonio.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
-    Activate { id: i64, plain: bool },
+    Activate { id: i64, plain: bool, paste: bool },
     Pin { id: i64, pinned: bool },
     Delete { id: i64 },
     Clear,
@@ -46,7 +58,7 @@ const TABS: [(Tab, &str); 5] = [
     (Tab::All, "Todo"),
     (Tab::Pinned, "Fijadas"),
     (Tab::Images, "Imágenes"),
-    (Tab::Text, "Texto y código"),
+    (Tab::Text, "Texto"),
     (Tab::Files, "Archivos"),
 ];
 
@@ -67,6 +79,8 @@ pub struct Popup<'a> {
     /// Contraseñas que se han pedido ver.
     revealed: HashSet<i64>,
     /// Ajuste del atajo, si está abierto.
+    saved_config: clip_core::Config,
+    prefs: settings::Preferences,
     shortcut: Option<ShortcutEditor>,
     near_cursor: bool,
     /// Esquina del panel, fijada en cuanto se conoce el cursor.
@@ -76,7 +90,12 @@ pub struct Popup<'a> {
 }
 
 impl<'a> Popup<'a> {
-    pub fn new(store: &'a Store, near_cursor: bool, paused: bool, act: impl FnMut(Action) + 'a) -> anyhow::Result<Self> {
+    pub fn new(
+        store: &'a Store,
+        near_cursor: bool,
+        paused: bool,
+        act: impl FnMut(Action) + 'a,
+    ) -> anyhow::Result<Self> {
         let mut popup = Self {
             entries: store.list()?,
             visible: Vec::new(),
@@ -91,6 +110,8 @@ impl<'a> Popup<'a> {
             confirm_clear: false,
             paused,
             revealed: HashSet::new(),
+            saved_config: Default::default(),
+            prefs: settings::Preferences::new(clip_core::Config::default()),
             shortcut: None,
             near_cursor,
             corner: None,
@@ -144,7 +165,7 @@ impl<'a> Popup<'a> {
 
     fn activate(&mut self, plain: bool) {
         if let Some(id) = self.current().map(|e| e.id) {
-            (self.act)(Action::Activate { id, plain });
+            (self.act)(Action::Activate { id, plain, paste: self.saved_config.auto_paste });
             self.done = true;
         }
     }
@@ -175,13 +196,11 @@ impl<'a> Popup<'a> {
         if hit(Modifiers::NONE, Key::Escape) {
             if self.confirm_clear {
                 self.confirm_clear = false;
-            } else if self.shortcut.take().is_none() {
+            } else {
                 self.done = true;
             }
         }
-        if self.shortcut.is_some() {
-            return;
-        }
+
         let last = self.visible.len().saturating_sub(1);
         let before = self.selected;
         if hit(Modifiers::NONE, Key::ArrowDown) {
@@ -247,29 +266,21 @@ impl<'a> Popup<'a> {
     fn close_button(&mut self, ui: &mut egui::Ui) {
         let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
         if resp.hovered() {
-            ui.painter().rect_filled(rect, 6.0, Color32::from_rgb(58, 61, 71));
+            ui.painter().rect_filled(rect, 8.0, palette().hover);
         }
-        let r = rect.shrink(10.0);
-        let stroke = Stroke::new(1.8, TEXT);
-        ui.painter().line_segment([r.left_top(), r.right_bottom()], stroke);
-        ui.painter().line_segment([r.right_top(), r.left_bottom()], stroke);
+        icons::paint(ui.painter(), rect.shrink(10.0), icons::CLOSE, palette().text);
         self.done |= resp.on_hover_text("Cerrar (Esc)").clicked();
     }
 
-    /// Ajuste del atajo, en lugar de la lista.
+    pub fn configure(&mut self, config: clip_core::Config) {
+        self.saved_config = config.clone();
+        self.prefs = settings::Preferences::new(config);
+    }
+
     fn settings(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("Atajo para abrir el historial");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.close_button(ui));
-        });
-        ui.add_space(12.0);
-        if !ShortcutEditor::available() {
-            ui.label("En los ajustes de teclado de tu escritorio, asigna una tecla a la orden «clip-rs toggle».");
-        } else if let Some(editor) = &mut self.shortcut {
-            editor.ui(ui);
-        }
-        ui.add_space(16.0);
-        if ui.button("Volver").clicked() {
+        if let Some(editor) = &mut self.shortcut
+            && self.prefs.show(ui, editor, &mut self.saved_config)
+        {
             self.shortcut = None;
         }
     }
@@ -279,10 +290,18 @@ impl<'a> Popup<'a> {
         let field = egui::TextEdit::singleline(&mut query)
             .hint_text("Buscar en el historial")
             .desired_width(ui.available_width() - 38.0)
-            .margin(vec2(10.0, 8.0));
+            .frame(
+                egui::Frame::new()
+                    .fill(palette().field)
+                    .stroke(Stroke::new(1.0, palette().border))
+                    .corner_radius(9.0)
+                    .inner_margin(egui::Margin { left: 36, right: 10, top: 9, bottom: 9 }),
+            );
         let r = ui
             .horizontal(|ui| {
                 let r = ui.add(field);
+                let lens = Rect::from_center_size(pos2(r.rect.min.x + 19.0, r.rect.center().y), vec2(14.0, 14.0));
+                icons::paint(ui.painter(), lens, icons::SEARCH, palette().muted);
                 self.close_button(ui);
                 r
             })
@@ -295,14 +314,10 @@ impl<'a> Popup<'a> {
             self.filter();
         }
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (tab, name) in TABS {
-                if ui.selectable_label(self.tab == tab, name).clicked() {
-                    self.set_tab(tab);
-                }
-            }
-        });
+        let selected = TABS.iter().position(|(tab, _)| *tab == self.tab).unwrap_or(0);
+        if let Some(i) = ui_kit::tabs(ui, &TABS.map(|(_, name)| name), selected) {
+            self.set_tab(TABS[i].0);
+        }
         ui.add_space(4.0);
     }
 
@@ -322,15 +337,25 @@ impl<'a> Popup<'a> {
                 }
                 return;
             }
-            ui.label(small("Intro pega · Mayús+Intro sin formato").color(MUTED));
+            ui.spacing_mut().item_spacing.x = 5.0;
+            hint(ui, "Intro", if self.saved_config.auto_paste { "pega" } else { "copia" });
+            hint(ui, "Mayús+Intro", "sin formato");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(small("Atajo")).on_hover_text("Elegir con qué teclas se abre").clicked() {
+                if ui_kit::settings::gear(ui).clicked() {
+                    if let Ok(c) = clip_core::Config::load() {
+                        self.configure(c);
+                    }
                     self.shortcut = Some(ShortcutEditor::new("clip-rs toggle", "Historial del portapapeles", "v"));
                 }
                 if ui.button(small("Vaciar")).clicked() {
                     self.confirm_clear = true;
                 }
-                if ui.button(small(if self.paused { "Reanudar" } else { "Pausar" })).clicked() {
+                let pause = if self.paused {
+                    egui::Button::new(small("Reanudar").color(palette().on_accent)).fill(palette().accent)
+                } else {
+                    egui::Button::new(small("Pausar"))
+                };
+                if ui.add(pause).clicked() {
                     self.paused = !self.paused;
                     (self.act)(Action::Pause);
                 }
@@ -345,7 +370,10 @@ impl<'a> Popup<'a> {
             } else {
                 "Sin resultados."
             };
-            ui.centered_and_justified(|ui| ui.label(egui::RichText::new(text).color(MUTED)));
+            let at = ui.max_rect().center();
+            let icon = Rect::from_center_size(at - vec2(0.0, 40.0), vec2(38.0, 42.0));
+            icons::paint(ui.painter(), icon, icons::CLIPBOARD, palette().accent);
+            ui.painter().text(at, Align2::CENTER_TOP, text, FontId::proportional(14.0), palette().muted);
             return;
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
@@ -368,16 +396,18 @@ impl<'a> Popup<'a> {
             let origin = ui.min_rect().min;
             let width = ui.available_width();
             let row_rect =
-                |i: usize| Rect::from_min_max(origin + vec2(0.0, tops[i]), origin + vec2(width, tops[i + 1] - 4.0));
+                |i: usize| Rect::from_min_max(origin + vec2(0.0, tops[i]), origin + vec2(width, tops[i + 1] - GAP));
             if std::mem::take(&mut self.scroll_to_selected) {
                 ui.scroll_to_rect(row_rect(self.selected), None);
             }
             // Solo se maquetan las filas a la vista.
             let first = tops.partition_point(|t| *t <= view.min.y).saturating_sub(1);
+            let mut last = first;
             for i in first..self.visible.len() {
                 if tops[i] > view.max.y {
                     break;
                 }
+                last = i;
                 let e = &self.entries[self.visible[i]];
                 let rect = row_rect(i);
                 let resp = ui.interact(rect, ui.scope_id().with(e.id), Sense::click());
@@ -391,22 +421,42 @@ impl<'a> Popup<'a> {
                 }
                 let thumb = self.thumbs.get(&e.id).and_then(Option::as_ref);
                 let shown = !e.secret || self.revealed.contains(&e.id);
-                paint_row(ui, rect, e, thumb, shown, selected, resp.hovered(), now);
-                if selected || resp.contains_pointer() {
-                    let mut x = rect.max.x - 10.0;
-                    let pin = if e.pinned { "Soltar" } else { "Fijar" };
-                    let see = e.secret.then_some((if shown { "Ocultar" } else { "Ver" }, Key::V));
-                    for (name, cmd) in [("Borrar", Key::Delete), (pin, Key::P)].into_iter().chain(see) {
-                        let r = Rect::from_min_max(pos2(x - 44.0, rect.max.y - 22.0), pos2(x, rect.max.y - 4.0));
-                        x -= 48.0;
-                        let b = ui.interact(r, ui.scope_id().with((e.id, cmd)), Sense::click());
-                        let color = if b.hovered() { ACCENT } else { MUTED };
-                        ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, name, FontId::proportional(11.5), color);
-                        if b.clicked() {
-                            command = Some((i, cmd));
-                        }
+                let active = selected || resp.contains_pointer();
+                let fill = if active { palette().hover } else { palette().card };
+                ui.painter().rect_filled(rect, 10.0, fill);
+                paint_row(ui, rect, e, thumb, shown, selected, now);
+                if selected {
+                    ui.painter().rect_stroke(rect, 10.0, Stroke::new(1.5, palette().accent), StrokeKind::Inside);
+                }
+                let pin = (icons::PIN, if e.pinned { "Soltar (Ctrl+P)" } else { "Fijar (Ctrl+P)" }, Key::P);
+                let see = (icons::EYE, if shown { "Ocultar" } else { "Ver" }, Key::V);
+                let buttons = [
+                    active.then_some((icons::TRASH, "Borrar (Supr)", Key::Delete)),
+                    (active || e.pinned).then_some(pin),
+                    (active && e.secret).then_some(see),
+                ];
+                let mut r = Rect::from_min_size(rect.right_top() + vec2(-8.0 - BUTTON, 14.0), vec2(BUTTON, BUTTON));
+                for (icon, tip, cmd) in buttons.into_iter().flatten() {
+                    let b = ui.interact(r, ui.scope_id().with((e.id, cmd)), Sense::click());
+                    if b.hovered() {
+                        ui.painter().rect_filled(r, 8.0, palette().field);
+                    }
+                    let on = b.hovered() || cmd == Key::P && e.pinned;
+                    icons::paint(
+                        ui.painter(),
+                        r.shrink(7.5),
+                        icon,
+                        if on { palette().accent } else { palette().muted },
+                    );
+                    r = r.translate(vec2(-BUTTON, 0.0));
+                    if b.on_hover_text(tip).clicked() {
+                        command = Some((i, cmd));
                     }
                 }
+            }
+            if self.thumbs.len() > MAX_THUMBS {
+                let seen: HashSet<i64> = self.visible[first..=last].iter().map(|i| self.entries[*i].id).collect();
+                self.thumbs.retain(|id, _| seen.contains(id));
             }
         });
         if let Some((i, cmd)) = command {
@@ -428,7 +478,32 @@ impl<'a> Popup<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Icono, color y fondo de la ficha de cada tipo de entrada.
+fn badge(e: &Entry) -> (Icon, Color32) {
+    match e.kind {
+        _ if e.secret => (icons::LOCK, Color32::from_rgb(255, 196, 140)),
+        Kind::Files => (icons::FILE, Color32::from_rgb(255, 221, 130)),
+        Kind::Image => (icons::IMAGE, palette().muted),
+        Kind::Text if is_link(&e.preview) => (icons::LINK, Color32::from_rgb(190, 184, 255)),
+        Kind::Text => (icons::TEXT, palette().accent),
+    }
+}
+
+fn is_link(text: &str) -> bool {
+    let text = text.trim();
+    (text.starts_with("https://") || text.starts_with("http://")) && !text.contains(char::is_whitespace)
+}
+
+fn tile(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
+    p.rect_filled(rect, 9.0, palette().field);
+    icons::paint(p, Rect::from_center_size(rect.center(), vec2(15.0, 15.0)), icon, color);
+}
+
+/// Miniatura con las esquinas redondeadas; `uv` es la parte que se enseña.
+fn picture(p: &Painter, rect: Rect, thumb: &TextureHandle, uv: Rect) {
+    p.add(RectShape::filled(rect, 7.0, Color32::WHITE).with_texture(thumb.id(), uv));
+}
+
 fn paint_row(
     ui: &egui::Ui,
     rect: Rect,
@@ -436,63 +511,84 @@ fn paint_row(
     thumb: Option<&TextureHandle>,
     shown: bool,
     selected: bool,
-    hovered: bool,
     now: i64,
 ) {
     let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    let fill = match (selected, hovered) {
-        (true, _) => Color32::from_rgb(48, 56, 74),
-        (_, true) => Color32::from_rgb(42, 44, 52),
-        _ => Color32::from_rgb(36, 37, 44),
-    };
-    p.rect_filled(rect, 8.0, fill);
-    if e.pinned {
-        let bar = Rect::from_min_size(rect.min + vec2(0.0, 8.0), vec2(3.0, rect.height() - 16.0));
-        p.rect_filled(bar, 2.0, ACCENT);
-    }
-    let inner = rect.shrink2(vec2(12.0, 7.0));
     let mut meta = vec![age(now - e.used)];
     meta.extend(e.source.as_deref().map(short_app));
     if e.secret {
         meta.insert(0, "contraseña".into());
     }
-    match e.kind {
+    let mut inner = rect.shrink(10.0);
+    // Sitio fijo para los botones, se vean o no: así no tapan el texto ni lo
+    // hacen bailar al pasar el ratón.
+    inner.max.x -= BUTTON * if e.secret { 3.0 } else { 2.0 } + 4.0;
+    let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    let mut left = Rect::from_min_size(inner.min, vec2(36.0, 36.0));
+    let title = match e.kind {
         Kind::Image => {
-            meta.push(format!("{} × {} px", e.width, e.height));
             meta.push(human_size(e.size));
-            let area = Rect::from_min_max(inner.min, inner.max - vec2(0.0, 18.0));
+            let size = format!("{} × {} px", e.width, e.height);
+            if let (Some(t), true) = (thumb, selected) {
+                // Elegida: entera y grande, con los datos debajo.
+                let (area, s) = (inner.size() - vec2(0.0, 22.0), t.resolution_vec2());
+                let k = (area.x / s.x).min(area.y / s.y).min(1.0);
+                picture(&p, Rect::from_min_size(inner.min, (s * k).round()), t, whole);
+                meta.insert(0, size);
+                p.text(
+                    inner.left_bottom(),
+                    Align2::LEFT_BOTTOM,
+                    meta.join(" · "),
+                    FontId::proportional(11.5),
+                    palette().muted,
+                );
+                return;
+            }
+            left.max = pos2(inner.min.x + 100.0, inner.max.y);
             match thumb {
                 Some(t) => {
-                    let s = t.resolution_vec2();
-                    let k = (area.width() / s.x).min(area.height() / s.y).min(1.0);
-                    let r = Rect::from_min_size(area.min, (s * k).round());
-                    p.image(t.id(), r, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+                    // Recorte centrado que llena el hueco sin deformar.
+                    let (s, r) = (t.resolution_vec2(), left.size());
+                    let k = (r.x / s.x).max(r.y / s.y);
+                    picture(&p, left, t, Rect::from_center_size(pos2(0.5, 0.5), r / (s * k)));
                 }
-                None => {
-                    p.text(area.min, Align2::LEFT_TOP, "Imagen no disponible", FontId::proportional(14.0), MUTED);
-                }
+                None => tile(&p, left, icons::IMAGE, palette().muted),
             }
+            if thumb.is_some() { size } else { "Imagen no disponible".into() }
         }
-        Kind::Files | Kind::Text => {
-            let text = if !shown {
-                // Siempre igual de larga, para no dar pistas.
-                "•".repeat(12)
-            } else if e.kind == Kind::Files {
-                let paths = clip_core::file_paths(&e.preview);
-                if paths.len() > 1 {
-                    meta.push(format!("{} archivos", paths.len()));
-                }
-                paths.join(", ")
-            } else {
-                e.preview.split_whitespace().take(60).collect::<Vec<_>>().join(" ")
-            };
-            let mut job = egui::text::LayoutJob::simple(text, FontId::proportional(14.0), TEXT, inner.width());
-            job.wrap.max_rows = 1;
-            job.wrap.break_anywhere = true;
-            p.galley(inner.min, ui.fonts_mut(|f| f.layout_job(job)), TEXT);
+        // Siempre igual de larga, para no dar pistas.
+        _ if !shown => "•".repeat(12),
+        Kind::Files => {
+            let paths = clip_core::file_paths(&e.preview);
+            if paths.len() > 1 {
+                meta.push(format!("{} archivos", paths.len()));
+            }
+            paths.join(", ")
         }
+        Kind::Text => e.preview.split_whitespace().take(60).collect::<Vec<_>>().join(" "),
+    };
+    if e.kind != Kind::Image {
+        let (icon, color) = badge(e);
+        tile(&p, left, icon, color);
     }
-    p.text(inner.left_bottom(), Align2::LEFT_BOTTOM, meta.join(" · "), FontId::proportional(11.5), MUTED);
+    let x = left.max.x + 12.0;
+    let mut job = egui::text::LayoutJob::simple(title, FontId::proportional(14.5), palette().text, inner.max.x - x);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let y = left.center().y;
+    p.galley(pos2(x, y - 19.0), ui.fonts_mut(|f| f.layout_job(job)), palette().text);
+    p.text(pos2(x, y + 18.0), Align2::LEFT_BOTTOM, meta.join(" · "), FontId::proportional(11.5), palette().muted);
+}
+
+/// Tecla dibujada y lo que hace.
+fn hint(ui: &mut egui::Ui, key: &str, what: &str) {
+    egui::Frame::new().fill(palette().field).corner_radius(5.0).inner_margin(egui::Margin::symmetric(5, 2)).show(
+        ui,
+        |ui| {
+            ui.label(egui::RichText::new(key).small());
+        },
+    );
+    ui.label(egui::RichText::new(what).small().color(palette().muted));
 }
 
 fn load_thumb(ctx: &egui::Context, png: Option<Vec<u8>>) -> Option<TextureHandle> {
@@ -504,7 +600,13 @@ fn load_thumb(ctx: &egui::Context, png: Option<Vec<u8>>) -> Option<TextureHandle
 
 fn age(secs: i64) -> String {
     match secs.max(0) {
-        s @ 0..60 => if s < 5 { "ahora".into() } else { format!("hace {s} s") },
+        s @ 0..60 => {
+            if s < 5 {
+                "ahora".into()
+            } else {
+                format!("hace {s} s")
+            }
+        }
         s @ 60..3600 => format!("hace {} min", s / 60),
         s @ 3600..86400 => format!("hace {} h", s / 3600),
         s => format!("hace {} d", s / 86400),
@@ -525,15 +627,30 @@ fn human_size(bytes: u64) -> String {
 }
 
 impl App for Popup<'_> {
+    fn shortcut_editor(&mut self, _win: usize) -> Option<&mut ShortcutEditor> {
+        self.shortcut.as_mut()
+    }
+
     fn ui(&mut self, _win: usize, ui: &mut egui::Ui) {
-        self.keys(ui);
+        if self.shortcut.is_none() {
+            self.keys(ui);
+        }
         let Some(corner) = self.place(ui) else { return };
         let rect = Rect::from_min_size(corner, SIZE);
-        if ui.input(|i| i.pointer.any_pressed() && i.pointer.latest_pos().is_some_and(|p| !rect.contains(p))) {
+        if self.shortcut.is_none()
+            && ui.input(|i| i.pointer.any_pressed() && i.pointer.latest_pos().is_some_and(|p| !rect.contains(p)))
+        {
             self.done = true;
             return;
         }
-        ui.painter().rect(rect, 12.0, BG, Stroke::new(1.0, Color32::from_rgb(62, 65, 76)), egui::StrokeKind::Inside);
+        // Sombra en cuatro anillos: la de egui rellena también lo que tapa el panel.
+        for (i, alpha) in [34, 22, 12, 5].into_iter().enumerate() {
+            let out = i as f32 * 2.5;
+            let ring = rect.translate(vec2(0.0, 2.0)).expand(out);
+            let stroke = Stroke::new(2.5, Color32::from_black_alpha(alpha));
+            ui.painter().rect_stroke(ring, 16.0 + out, stroke, StrokeKind::Outside);
+        }
+        ui.painter().rect(rect, 16.0, palette().bg, Stroke::new(1.0, palette().border), StrokeKind::Inside);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(12.0)));
         if self.shortcut.is_some() {
             self.settings(&mut child);

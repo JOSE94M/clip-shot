@@ -60,6 +60,7 @@ fn main() -> Result<()> {
 /// El propio proceso del atajo dibuja la ventana: al cerrarla termina y toda
 /// su memoria se libera. El demonio solo lleva la cuenta de si hay una.
 fn toggle() -> Result<()> {
+    ui_kit::load_theme("clip-rs");
     let link = clip_ipc::connect()?;
     clip_ipc::send(&link, &Request::Toggle)?;
     let reply: Reply = clip_ipc::recv(&link)?;
@@ -70,7 +71,7 @@ fn toggle() -> Result<()> {
     let store = Store::open(&data_dir(), &reply.key.context("el demonio es de otra versión: reinícialo")?)?;
     let act = |action: Action| {
         let req = match action {
-            Action::Activate { id, plain } => Request::Activate { id, plain, paste: config.auto_paste },
+            Action::Activate { id, plain, paste } => Request::Activate { id, plain, paste },
             Action::Pin { id, pinned } => Request::Pin { id, pinned },
             Action::Delete { id } => Request::Delete { id },
             Action::Clear => Request::Clear,
@@ -81,5 +82,6 @@ fn toggle() -> Result<()> {
         }
     };
     let mut popup = Popup::new(&store, config.near_cursor, reply.paused, act)?;
+    popup.configure(config);
     ui_kit::run(&mut popup, ui_kit::Placement::ActiveOutput, Some(link.as_fd()))
 }

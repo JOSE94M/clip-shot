@@ -1,4 +1,4 @@
-use crate::{Outcome, Overlay, Settings, Shot, toolbar};
+use crate::{Outcome, Overlay, Pin, Settings, Shot, toolbar};
 use shot_capture::Frame;
 use shot_config::Config;
 use ui_kit::{
@@ -20,7 +20,8 @@ fn overlay() -> Overlay {
             pixels.extend([v, v, v.saturating_add(10), 255]);
         }
     }
-    let frame = Frame { name: String::new(), width: W as u32, height: H as u32, pixels, logical: [0, 0, W as i32, H as i32] };
+    let frame =
+        Frame { name: String::new(), width: W as u32, height: H as u32, pixels, logical: [0, 0, W as i32, H as i32] };
     Overlay::new(vec![frame], &Config::default())
 }
 
@@ -118,12 +119,14 @@ fn escribir_texto_no_activa_atajos() {
     let click = drag(pos2(200.0, 200.0), pos2(200.0, 200.0));
     // «r» y «b» son atajos de herramienta; Intro copia si no se escribe.
     let typed = vec![
-        vec![Event::Key { key: Key::R, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }, Event::Text("r".into())],
+        vec![
+            Event::Key { key: Key::R, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+            Event::Text("r".into()),
+        ],
         vec![Event::Text("ábñ".into())],
     ];
     let mut app = overlay();
-    let frames =
-        [select(), key(Key::T, Modifiers::NONE), click, typed, key(Key::Enter, Modifiers::NONE)].concat();
+    let frames = [select(), key(Key::T, Modifiers::NONE), click, typed, key(Key::Enter, Modifiers::NONE)].concat();
     snapshot("texto", &mut app, [W, H], frames);
     assert!(!app.finished());
     assert_eq!(app.tool, shot_editor::Tool::Text);
@@ -210,19 +213,155 @@ fn el_tamano_de_letra_se_escribe_o_se_cambia_con_flechas() {
     let bar = toolbar::place(app.selection.unwrap(), Rect::from_min_size(Pos2::ZERO, vec2(W as f32, H as f32)));
     let field = bar.min + toolbar::SIZE_FIELD;
     let typed = vec![vec![Event::Text("7".into())], vec![Event::Text("2".into())]];
-    let frames = [
-        click,
-        vec![vec![Event::Text("hola".into())]],
-        drag(field, field),
-        typed,
-        up,
-        vec![vec![]],
-    ]
-    .concat();
+    let frames = [click, vec![vec![Event::Text("hola".into())]], drag(field, field), typed, up, vec![vec![]]].concat();
     snapshot("letra2", &mut app, [W, H], frames);
     assert_eq!((app.style.text_size, app.number.as_str()), (73.0, "73"));
     assert_eq!(app.selection.unwrap().min, pos2(100.0, 100.0));
     snapshot("letra3", &mut app, [W, H], drag(pos2(600.0, 400.0), pos2(600.0, 400.0)));
     let s = app.scene.shapes().next().unwrap();
-    assert_eq!((&s.kind, s.style.text_size), (&shot_editor::Kind::Text(shot_editor::p(200.0, 200.0), "hola".into()), 73.0));
+    assert_eq!(
+        (&s.kind, s.style.text_size),
+        (&shot_editor::Kind::Text(shot_editor::p(200.0, 200.0), "hola".into()), 73.0)
+    );
+}
+
+#[test]
+fn ajustes_desde_la_barra_conservan_la_seleccion() {
+    let mut app = overlay();
+    let point = pos2(660.0, 568.0);
+    let frames = [select(), vec![vec![], vec![]], drag(point, point)].concat();
+    snapshot("barra-ajustes", &mut app, [W, H], frames);
+    assert!(app.settings.is_some());
+    let selected = app.selection.unwrap();
+    snapshot("volver", &mut app, [W, H], key(Key::Escape, Modifiers::NONE));
+    assert!(app.settings.is_none() && !app.finished());
+    assert_eq!(app.selection, Some(selected));
+}
+
+#[test]
+fn guardar_conserva_el_atajo_al_reabrir() {
+    use std::{env, fs, process::Command};
+
+    // El subproceso permite aislar HOME y XDG sin alterar los demás tests.
+    if env::var_os("SHOT_TEST_GUARDAR").is_some() {
+        return guardar_en_carpeta_aislada();
+    }
+    let root = env::temp_dir().join(format!("shot-settings-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let result = Command::new(env::current_exe().unwrap())
+        .args(["--exact", "tests::guardar_conserva_el_atajo_al_reabrir"])
+        .env("SHOT_TEST_GUARDAR", "1")
+        .env("HOME", &root)
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CURRENT_DESKTOP", "COSMIC")
+        .env_remove("SNAPSHOT_DIR")
+        .status();
+    let saved = root.join("cosmic/com.system76.CosmicSettings.Shortcuts/custom.bak").is_file();
+    fs::remove_dir_all(root).unwrap();
+    assert!(result.unwrap().success() && saved);
+}
+
+fn guardar_en_carpeta_aislada() {
+    use std::{env, fs};
+    let root = std::path::PathBuf::from(env::var_os("XDG_CONFIG_HOME").unwrap());
+    assert_eq!(root.parent(), Some(env::temp_dir().as_path()));
+    assert!(root.file_name().unwrap().to_string_lossy().starts_with("shot-settings-"));
+    let dir = root.join("cosmic/com.system76.CosmicSettings.Shortcuts");
+    fs::create_dir_all(dir.join("v1")).unwrap();
+    let custom = dir.join("v1/custom");
+    let old = r#"{
+        (modifiers: [Ctrl], key: "p"): Spawn("shot-rs region"),
+        (modifiers: [Ctrl, Alt], key: "p"): Spawn("otra"),
+        (modifiers: [Super], key: "v"): Spawn("clip-rs toggle"),
+    }"#;
+    fs::write(&custom, old).unwrap();
+    let size = [Settings::SIZE.0 as usize, Settings::SIZE.1 as usize];
+    let click = |x, y| drag(pos2(x, y), pos2(x, y));
+    let mut settings = Settings::new(Config::default());
+    // Añadir Alt a Ctrl+P, cambiar de pestaña y guardar desde Ventana.
+    let frames = [click(340.0, 62.0), click(149.0, 171.0), click(265.0, 134.0), click(47.0, 555.0)].concat();
+    snapshot("conflicto", &mut settings, size, frames);
+    assert_eq!(fs::read_to_string(&custom).unwrap(), old);
+    assert!(!dir.join("custom.bak").exists());
+    snapshot("confirmar", &mut settings, size, click(47.0, 555.0));
+    assert_eq!(fs::read_to_string(dir.join("custom.bak")).unwrap(), old);
+    let new = fs::read_to_string(&custom).unwrap();
+    assert!(new.contains("modifiers: [Ctrl, Alt]") && new.contains("clip-rs toggle"));
+    assert!(!new.contains("otra") && !new.contains("modifiers: [Ctrl]"));
+    let mut reopened = Settings::new(Config::load().unwrap());
+    snapshot("reabrir", &mut reopened, size, click(47.0, 555.0));
+    assert_eq!(fs::read_to_string(&custom).unwrap(), new);
+    assert_eq!(fs::read_to_string(dir.join("custom.bak")).unwrap(), old);
+    // Quitar Alt tras reabrir debe devolver exactamente Ctrl+P.
+    let frames = [click(340.0, 62.0), click(149.0, 171.0), click(47.0, 555.0)].concat();
+    snapshot("restaurar", &mut reopened, size, frames);
+    let restored = fs::read_to_string(&custom).unwrap();
+    assert!(restored.contains("modifiers: [Ctrl],") && restored.contains("key: \"p\""));
+    assert_eq!(fs::read_to_string(dir.join("custom.bak")).unwrap(), new);
+}
+
+#[test]
+fn pulsar_en_otro_monitor_no_borra_las_figuras() {
+    let mut app = overlay();
+    let frames = [select(), draw_with(Key::R, pos2(200.0, 200.0), pos2(300.0, 300.0))].concat();
+    snapshot("otro-monitor", &mut app, [W, H], frames);
+    app.opened(1, &Default::default());
+    app.press(1, pos2(10.0, 10.0));
+    assert!(!app.scene.is_empty() && app.selection.is_some());
+}
+
+#[test]
+fn la_captura_fijada_sigue_al_raton_sin_adelantarse() {
+    let shot =
+        Shot { width: 50, height: 50, rgba: vec![9; 10_000], output: String::new(), x: 100, y: 100, logical: (50, 50) };
+    let mut pin = Pin::new(shot);
+    let moves = [12.0, 14.0, 16.0].map(|x| Event::PointerMoved(pos2(x, 10.0))).to_vec();
+    render_offscreen(&mut pin, [50, 50], vec![vec![button(pos2(10.0, 10.0), true)], moves]);
+    assert_eq!(pin.position(), (106, 100));
+}
+
+#[test]
+fn los_ajustes_rellenan_una_ventana_mayor() {
+    let px = snapshot("ajustes-grande", &mut Settings::new(Config::default()), [900, 800], vec![]);
+    assert!(px.iter().all(|c| c.a() == 255));
+}
+
+#[test]
+fn una_figura_a_medias_se_ve_recortada_por_la_seleccion() {
+    let from = pos2(600.0, 300.0);
+    let start =
+        vec![vec![Event::PointerMoved(from), button(from, true)], vec![Event::PointerMoved(pos2(900.0, 300.0))]];
+    let mut app = overlay();
+    let plain = snapshot("sin-figura", &mut app, [W, H], select());
+    let mut app = overlay();
+    let px = snapshot("a-medias", &mut app, [W, H], [select(), key(Key::L, Modifiers::NONE), start].concat());
+    let at = |v: &[Color32], x: usize, y: usize| v[y * W + x].to_array();
+    assert_eq!(at(&px, 650, 300), [240, 62, 62, 255]);
+    assert_eq!(at(&px, 800, 300), at(&plain, 800, 300));
+}
+
+#[test]
+fn temas_en_ajustes_y_barra() {
+    for i in 0..2 {
+        ui_kit::Theme::preset(i).activate().unwrap();
+        let mut app = overlay();
+        snapshot(&format!("tema-{i}"), &mut app, [W, H], [select(), vec![vec![], vec![], vec![]]].concat());
+        for tab in 0..4 {
+            let mut settings = Settings::new(Config::default());
+            settings.panel.tab = tab;
+            snapshot(&format!("tema-{i}-{tab}"), &mut settings, [560, 640], vec![vec![]]);
+        }
+    }
+}
+
+#[test]
+fn cambiar_tema_no_altera_los_pixeles_ni_la_anotacion() {
+    let render = |i| {
+        ui_kit::Theme::preset(i).activate().unwrap();
+        let events =
+            [select(), draw_with(Key::R, pos2(170., 170.), pos2(360., 350.)), key(Key::C, Modifiers::CTRL)].concat();
+        let Outcome::Copy(shot) = finish(&format!("anotacion-{i}"), events) else { panic!("faltan los píxeles") };
+        shot.rgba
+    };
+    assert_eq!(render(0), render(1));
 }

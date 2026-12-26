@@ -1,34 +1,66 @@
-# clip-rs y shot-rs
+# clip-rs, shot-rs y clock-rs
 
-<img src="packaging/icons/clip-rs.svg" width="72" alt="clip-rs"> <img src="packaging/icons/shot-rs.svg" width="72" alt="shot-rs">
+<img src="packaging/icons/clip-rs.svg" width="72" alt="clip-rs"> <img src="packaging/icons/shot-rs.svg" width="72" alt="shot-rs"> <img src="packaging/icons/clock-rs.svg" width="72" alt="clock-rs">
 
-Historial del portapapeles y capturas con anotaciones, nativos en Rust para Wayland (COSMIC, KDE, Hyprland, Sway). Sin GPU, WebView ni conexión a Internet.
+Historial del portapapeles, capturas con anotaciones y reloj con cuentas atrás y alarmas, nativos en Rust para Wayland (COSMIC, KDE, Hyprland, Sway). Sin GPU, WebView ni conexión a Internet.
 
 ## Instalar
 
 ```bash
 ./packaging/deb.sh
-sudo apt install ./dist/clip-rs_0.2.0_amd64.deb ./dist/shot-rs_0.2.0_amd64.deb
+sudo apt install ./dist/clip-rs_0.6.0_amd64.deb ./dist/shot-rs_0.6.0_amd64.deb ./dist/clock-rs_0.6.0_amd64.deb
 clip-rs autostart on
 ```
 
 En Arch o CachyOS: `cd packaging && makepkg -si`.
 
-En COSMIC, elige las teclas en cada app: botón «Atajo» de clip-rs y `shot-rs settings`. En otros escritorios, asigna estas órdenes en los ajustes de teclado:
+Si actualizas desde la 0.5 y ya usas el servicio de clip-rs, ejecuta una vez `systemctl --user restart clip-rs` para cargar el binario nuevo.
+
+## Ajustes de la versión 0.6.0
+
+Usa el engranaje de la parte inferior del historial, de la barra de captura o de la esquina superior derecha del reloj. En shot-rs también puedes ejecutar `shot-rs settings`.
+
+- **clip-rs** permite elegir si Intro pega o solo copia, la posición de apertura y los límites por entrada, cantidad y espacio. En Privacidad se configuran las contraseñas, las exclusiones y los terminales con un identificador por línea. El demonio aplica los cambios al recibir la siguiente copia, sin reiniciar. La posición cambia al volver a abrir la ventana.
+- **shot-rs** permite elegir carpeta, plantilla y formato con un ejemplo del nombre disponible. La lupa se actualiza al volver a la selección. Los cambios de puntero y de estilo inicial de dibujo se aplican a la siguiente captura. También se puede activar la copia al guardar y el aviso.
+- **clock-rs** permite silenciar los avisos, elegir y probar tres sonidos del sistema, cambiar la duración de 1 a 3600 segundos y posponer entre 1 y 1440 minutos. Los cambios se aplican al abrir el siguiente aviso.
+
+En **Apariencia**, elige Ciruela (de fábrica), Cobre, Cereza o Grafito. Pulsa una muestra o escribe `#RRGGBB` para personalizar fondo, tarjetas, texto y acento. El panel calcula los tonos secundarios y mantiene la última vista previa válida si el contraste del texto baja de 4,5 a 1. «Guardar» conserva los cambios. «Cerrar» o Esc descartan los cambios pendientes. «Usar estos colores en las otras apps» copia inmediatamente solo la paleta. Las demás aplicaciones la leen al abrirse. Los colores de anotación son independientes.
+
+Cada app guarda sus colores en `~/.config/<app>/theme.toml`, junto a `config.toml`. Se respeta `XDG_CONFIG_HOME`. La 0.6 mantiene los campos anteriores de clip-rs y shot-rs. Si vuelves a la 0.5, las versiones antiguas ignoran el tema y los ajustes nuevos del reloj. No hay que quitar campos de los archivos existentes.
+
+## Atajos
+
+En COSMIC, abre el engranaje y entra en «Atajo» en clip-rs. En shot-rs, selecciona una zona y pulsa el engranaje de la barra o ejecuta `shot-rs settings`. Puedes volver a la captura con «Cerrar» sin perder las anotaciones.
+
+1. En shot-rs, elige «Zona», «Ventana» o «Pantalla completa». Cada modo tiene su propio atajo.
+2. Pulsa «Detectar» y teclea la combinación. Esc cancela la detección. Para letras, signos, espacio y teclas muertas añade Super, Ctrl o Alt. Mayús por sí sola no basta.
+3. Pulsa «Guardar». En shot-rs puedes cambiar de modo y guardar los tres atajos a la vez. Si algún atajo está ocupado, revisa qué acción se sustituiría y confirma con «Sustituir».
+
+Durante la detección se pide al compositor que deje pasar sus atajos. Si intercepta la combinación, cancela y usa las casillas y la lista manual. Las teclas se identifican según la distribución activa, incluida la Ñ.
+
+En otros escritorios, asigna estas órdenes en los ajustes de teclado.
 
 | Orden | Atajo habitual |
 |---|---|
 | `clip-rs toggle` | Super+V |
 | `shot-rs region` | Impr Pant |
 | `shot-rs window` | Alt+Impr Pant |
+| `shot-rs full` | Mayús+Impr Pant |
 
 `clip-rs help` y `shot-rs help` muestran el resto. Solo debe haber un gestor de portapapeles en marcha.
+
+## Reloj
+
+`clock-rs` abre la ventana y `clock-rs timer 10m Pizza` empieza una cuenta atrás desde la terminal. Los tiempos se escriben como `10` (minutos), `45s` o `1h 30m`. `clock-rs list` muestra lo programado.
+
+Los avisos suenan aunque la ventana esté cerrada: los lanza systemd con `clock-rs.timer`, que se crea en `~/.config/systemd/user` y se borra cuando no queda nada pendiente. De fábrica suenan durante un máximo de cinco minutos. clock-rs no despierta un equipo suspendido o apagado: avisa al volver y, si ya ha pasado el tiempo de sonido configurado, sin sonido.
 
 ## Cómo está hecho
 
 - `crates/ui-kit`: ventana Wayland (`wl_shm`) y egui pintado por software.
 - `clip/`: `core` (tipos y configuración), `wayland` (data-control, app activa, pegado), `storage` (SQLite e imágenes por hash), `ipc` (socket), `ui`, `app`.
 - `shot/`: `capture` (ext-image-copy-capture → wlr-screencopy → portal), `editor` (escena vectorial), `export`, `config`, `ui`, `app`.
+- `clock/`: `alerts` (tiempos y archivo), `schedule` (systemd), `window`, `ring` (aviso y sonido).
 
 El demonio de clip-rs no tiene interfaz: el proceso que lanza el atajo dibuja la ventana y termina al cerrarla. shot-rs no tiene demonio. Entrega las capturas a clip-rs por `$XDG_RUNTIME_DIR/clip-rs.sock`; si no está, un proceso propio sirve el portapapeles hasta que se copie otra cosa.
 
@@ -44,16 +76,18 @@ El demonio de clip-rs no tiene interfaz: el proceso que lanza el atajo dibuja la
 
 - No hay versión X11.
 - GNOME no permite gestores de portapapeles externos en Wayland: clip-rs no funciona ahí.
-- Elegir el atajo desde la app solo funciona en COSMIC: edita su archivo de atajos y deja una copia en `custom.bak`.
+- Elegir el atajo desde la app solo funciona en COSMIC: edita `~/.config/cosmic/com.system76.CosmicSettings.Shortcuts/v1/custom` y guarda la versión anterior en `com.system76.CosmicSettings.Shortcuts/custom.bak`, fuera de `v1`.
+- clock-rs necesita systemd.
 - La selección se limita a un monitor. `shot-rs window` solo funciona en COSMIC.
 
 ## Pruebas
 
 ```bash
-cargo test --workspace
+mkdir -p dist/capturas
+XDG_CONFIG_HOME="$(mktemp -d)" SNAPSHOT_DIR="$PWD/dist/capturas" cargo test --workspace
 ```
 
-`SNAPSHOT_DIR=/ruta cargo test` guarda imágenes de las ventanas. `UI_KIT_TIMING=1 shot-rs region` muestra lo que tarda en aparecer.
+`SNAPSHOT_DIR=/ruta cargo test` guarda imágenes de las ventanas. Los archivos con `tema-0` muestran Ciruela y los de `tema-1` muestran Cobre. `UI_KIT_TIMING=1 shot-rs region` muestra lo que tarda en aparecer.
 
 ## Licencia
 

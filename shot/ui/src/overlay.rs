@@ -1,9 +1,10 @@
-use crate::{Shot, toolbar};
+use ui_kit::palette;
+use crate::{Settings, Shot, toolbar};
 use shot_capture::Frame;
 use shot_config::Config;
 use shot_editor::{Kind, P, Scene, Shape, Style, Tool, draw, p, tiny_skia::PixmapMut};
 use ui_kit::{
-    ACCENT, App, Canvas, OutputInfo,
+    App, Canvas, OutputInfo,
     egui::{
         self, Align2, Color32, CursorIcon, Event, FontId, Key, Modifiers, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2,
         vec2,
@@ -77,6 +78,7 @@ pub struct Overlay {
     pub(crate) hex: String,
     /// Tamaño tal como se está escribiendo en la barra.
     pub(crate) number: String,
+    pub(crate) settings: Option<Settings>,
     result: Option<Request>,
 }
 
@@ -135,6 +137,7 @@ impl Overlay {
             magnifier: config.magnifier,
             pointer: None,
             hex: toolbar::to_hex(color),
+            settings: None,
             result: None,
         }
     }
@@ -282,6 +285,31 @@ impl Overlay {
             }
         }
         Some((out, w, h))
+    }
+
+    /// Selección y alrededores a tamaño real, copiando cada píxel una vez: en
+    /// 4K, cada copia de la pantalla cuesta unos 3 ms.
+    fn paint_direct(&mut self, canvas: &mut Canvas, [x0, y0, x1, y1]: [usize; 4]) {
+        self.refresh_cache();
+        let w = canvas.width;
+        for y in y0..y1 {
+            canvas.pixels[y * w + x0..y * w + x1].copy_from_slice(&self.cache[y * w + x0..y * w + x1]);
+        }
+        let h = canvas.height as u32;
+        if let Some(d) = &self.draft
+            && let Some(mut pm) = PixmapMut::from_bytes(canvas.bytes_mut(), w as u32, h)
+        {
+            draw(&mut pm, d);
+        }
+        // Lo oscurecido va después: recorta lo que la figura saque fuera.
+        let dim = &self.screen(self.active).dim;
+        let mut copy = |from: usize, to: usize| canvas.pixels[from..to].copy_from_slice(&dim[from..to]);
+        copy(0, y0 * w);
+        for y in y0..y1 {
+            copy(y * w, y * w + x0);
+            copy(y * w + x1, (y + 1) * w);
+        }
+        copy(y1 * w, dim.len());
     }
 
     fn render(&mut self) -> Option<Shot> {
@@ -440,10 +468,14 @@ impl Overlay {
         }
     }
 
-    fn press(&mut self, win: usize, q: Pos2) {
+    pub(crate) fn press(&mut self, win: usize, q: Pos2) {
         self.commit_draft();
+        // Las figuras pertenecen a la captura de un monitor: no perderlas por
+        // pulsar en otro.
+        if win != self.active && !self.scene.is_empty() {
+            return;
+        }
         if win != self.active || self.selection.is_none() {
-            // Las figuras pertenecen a la captura de un monitor.
             if win != self.active {
                 self.scene = Scene::default();
                 self.active = win;
@@ -588,11 +620,11 @@ impl Overlay {
 
     fn decorations(&self, ui: &egui::Ui, sel: Rect) {
         let painter = ui.painter();
-        painter.rect_stroke(sel, 0.0, Stroke::new(1.0, ACCENT), StrokeKind::Outside);
+        painter.rect_stroke(sel, 0.0, Stroke::new(1.0, palette().accent), StrokeKind::Outside);
         for x in [sel.min.x, sel.center().x, sel.max.x] {
             for y in [sel.min.y, sel.center().y, sel.max.y] {
                 if pos2(x, y) != sel.center() {
-                    painter.circle(pos2(x, y), 4.0, Color32::WHITE, Stroke::new(1.5, ACCENT));
+                    painter.circle(pos2(x, y), 4.0, Color32::WHITE, Stroke::new(1.5, palette().accent));
                 }
             }
         }
@@ -653,7 +685,7 @@ impl Overlay {
                 let edge = x % cell == 0 || y % cell == 0 || x % cell == cell - 1 || y % cell == cell - 1;
                 let (sx, sy) = (cx + i, cy + j);
                 let color = if border {
-                    ACCENT
+                    palette().accent
                 } else if i == 0 && j == 0 && edge {
                     // Rojo: se ve sobre fondos claros y oscuros.
                     Color32::from_rgb(255, 60, 60)
@@ -670,10 +702,10 @@ impl Overlay {
 
 pub(crate) fn badge(ui: &egui::Ui, at: Pos2, text: &str) {
     let painter = ui.painter();
-    let galley = painter.layout_no_wrap(text.into(), FontId::proportional(13.0), Color32::WHITE);
+    let galley = painter.layout_no_wrap(text.into(), FontId::proportional(13.0), palette().text);
     let rect = Rect::from_min_size(at, galley.size() + vec2(14.0, 6.0));
-    painter.rect_filled(rect, 5.0, Color32::from_black_alpha(200));
-    painter.galley(rect.min + vec2(7.0, 3.0), galley, Color32::WHITE);
+    painter.rect_filled(rect, 5.0, palette().bg);
+    painter.galley(rect.min + vec2(7.0, 3.0), galley, palette().text);
 }
 
 /// Copia una captura al lienzo; si los tamaños no coinciden, la adapta.
@@ -700,6 +732,17 @@ impl App for Overlay {
     fn background(&mut self, win: usize, canvas: &mut Canvas, scale: f32) -> bool {
         self.scale[win] = scale;
         let (w, h) = (self.screen(win).width, self.screen(win).height);
+        // «Ocultar datos» lee lo que tapa, y fuera del recorte aún no hay nada.
+        let reads = matches!(&self.draft, Some(Shape { kind: Kind::Pixelate(..), .. }));
+        if win == self.active
+            && !reads
+            && (canvas.width, canvas.height) == (w, h)
+            && let Some(c) = self.crop()
+        {
+            self.paint_direct(canvas, c);
+            self.loupe(win, canvas, scale);
+            return true;
+        }
         blit(canvas, &self.screen(win).dim, w, h);
         if win == self.active
             && let Some(c) = self.crop()
@@ -724,8 +767,27 @@ impl App for Overlay {
         true
     }
 
+    fn shortcut_editor(&mut self, win: usize) -> Option<&mut ui_kit::ShortcutEditor> {
+        if win != self.active {
+            return None;
+        }
+        self.settings.as_mut()?.shortcut_editor(win)
+    }
+
     fn ui(&mut self, win: usize, ui: &mut egui::Ui) {
         self.size[win] = ui.ctx().content_rect().size();
+        if let Some(settings) = &mut self.settings {
+            if win == self.active {
+                ui.painter().rect_filled(ui.max_rect(), 0.0, Color32::from_black_alpha(120));
+                settings.panel(ui);
+                if let Some(value)=settings.saved_magnifier{self.magnifier=value;}
+                if settings.finished() {
+                    self.settings = None;
+                    ui.ctx().request_repaint();
+                }
+            }
+            return;
+        }
         self.keys(ui);
         // La barra se maqueta antes: decide si el clic era suyo.
         let mut blocked = false;
@@ -744,10 +806,10 @@ impl App for Overlay {
         } else if self.selection.is_none() && win == self.pointer.map_or(0, |(w, _)| w) {
             let at = pos2(self.size[win].x / 2.0, 28.0);
             let text = "Arrastra para elegir una zona · Ctrl+A todo el monitor · Esc salir";
-            let galley = ui.painter().layout_no_wrap(text.into(), FontId::proportional(14.0), Color32::WHITE);
+            let galley = ui.painter().layout_no_wrap(text.into(), FontId::proportional(14.0), palette().text);
             let rect = Align2::CENTER_CENTER.anchor_size(at, galley.size() + vec2(24.0, 12.0));
-            ui.painter().rect_filled(rect, 8.0, Color32::from_black_alpha(190));
-            ui.painter().galley(rect.min + vec2(12.0, 6.0), galley, Color32::WHITE);
+            ui.painter().rect_filled(rect, 8.0, palette().bg);
+            ui.painter().galley(rect.min + vec2(12.0, 6.0), galley, palette().text);
         }
         if let Some((w, q)) = self.pointer
             && w == win

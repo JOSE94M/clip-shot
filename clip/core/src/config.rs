@@ -65,13 +65,16 @@ impl Config {
 
     /// Lee la configuración; si no existe, la crea con los valores de fábrica.
     pub fn load() -> Result<Self> {
-        let path = Self::path();
-        match std::fs::read_to_string(&path) {
+        Self::load_from(&Self::path())
+    }
+
+    pub fn load_from(path: &std::path::Path) -> Result<Self> {
+        match std::fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text).with_context(|| format!("{} no es válido", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let config = Self::default();
-                std::fs::create_dir_all(config_dir())?;
-                std::fs::write(&path, toml::to_string_pretty(&config)?)?;
+                std::fs::create_dir_all(path.parent().context("Ruta sin carpeta")?)?;
+                std::fs::write(path, toml::to_string_pretty(&config)?)?;
                 Ok(config)
             }
             Err(e) => Err(e).with_context(|| format!("no se puede leer {}", path.display())),

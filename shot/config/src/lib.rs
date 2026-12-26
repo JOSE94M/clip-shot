@@ -103,6 +103,15 @@ impl Config {
         Ok(())
     }
 
+    pub fn valid_filename(&self) -> bool {
+        use std::fmt::Write;
+        let mut name = String::new();
+        write!(name, "{}", chrono::Local::now().naive_local().format(&self.filename)).is_ok()
+            && !name.trim().is_empty()
+            && !name.contains(['/', '\0'])
+            && name.len() + 1 + self.format.extension().len() <= 255
+    }
+
     /// Ruta libre para una captura hecha ahora.
     pub fn new_path(&self) -> PathBuf {
         self.path_at(&chrono::Local::now().naive_local())
@@ -165,5 +174,23 @@ mod tests {
         assert_eq!(parse_hex("ñññ"), None);
         let dirs = "# x\nXDG_PICTURES_DIR=\"$HOME/Imágenes\"\n";
         assert_eq!(parse_pictures(dirs, Path::new("/home/u")), Some("/home/u/Imágenes".into()));
+    }
+
+    #[test]
+    fn configuracion_anterior_conserva_el_dibujo() {
+        let old = r##"filename = "Foto_%Y"
+color = "#db361e"
+stroke_width = 8.0
+format = "jpeg"
+copy_on_save = false"##;
+        let c: Config = toml::from_str(old).unwrap();
+        assert_eq!(c.rgb(), [219, 54, 30]);
+        assert_eq!(c.stroke_width, 8.);
+        assert!(!c.copy_on_save);
+        assert!(c.valid_filename());
+        assert_eq!(toml::from_str::<Config>(&toml::to_string(&c).unwrap()).unwrap(), c);
+        for name in ["", "%Q", "../x"] {
+            assert!(!Config { filename: name.into(), ..c.clone() }.valid_filename());
+        }
     }
 }

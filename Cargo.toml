@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/ui-kit", "clip/*", "shot/*"]
+members = ["crates/ui-kit", "clip/*", "shot/*", "clock"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 
@@ -50,14 +50,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
-opt-level = "s"
-
-# El rasterizado y los bucles de píxeles sí van a máxima velocidad.
-[profile.release.package.ui-kit]
-opt-level = 3
-[profile.release.package.tiny-skia]
-opt-level = 3
-[profile.release.package.shot-editor]
+# Con «s», codificar un PNG 4K tarda siete veces más.
 opt-level = 3
 
 [profile.dev.package."*"]

@@ -1,8 +1,8 @@
 # Paquete local: ejecutar «makepkg -si» dentro de esta carpeta.
 # Para publicarlo en AUR hay que añadir la URL del repositorio en `source`.
 pkgbase=clip-shot
-pkgname=(clip-rs shot-rs)
-pkgver=0.2.0
+pkgname=(clip-rs shot-rs clock-rs)
+pkgver=0.6.0
 pkgrel=1
 arch=(x86_64)
 license=(MIT)
@@ -34,4 +34,11 @@ package_shot-rs() {
     depends=(gcc-libs libxkbcommon)
     optdepends=("clip-rs: historial del portapapeles" "xdg-utils: abrir la captura guardada")
     _install shot-rs
+}
+
+package_clock-rs() {
+    pkgdesc="Cuentas atrás y alarmas para Wayland"
+    depends=(gcc-libs libxkbcommon systemd)
+    optdepends=("sound-theme-freedesktop: sonido de los avisos" "pipewire: reproducir el sonido")
+    _install clock-rs
 }

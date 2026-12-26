@@ -1,7 +1,8 @@
-//! Capa de ventana común a clip-rs y shot-rs: superficies Wayland en memoria
+//! Capa de ventana común a clip-rs, shot-rs y clock-rs: superficies Wayland en memoria
 //! compartida y egui pintado por software. Sin GPU, sin toolkit y sin bucle
 //! oculto: el proceso vive lo que vive la ventana.
 
+pub mod icons;
 mod keyboard;
 mod raster;
 mod shortcut;
@@ -39,18 +40,45 @@ pub fn render_offscreen(app: &mut dyn App, size: [usize; 2], frames: Vec<Vec<egu
     pixels
 }
 
-/// Tema oscuro común a las dos aplicaciones.
+/// Pestañas segmentadas. Devuelve la que se acaba de pulsar.
+pub fn tabs(ui: &mut egui::Ui, names: &[&str], selected: usize) -> Option<usize> {
+    use egui::{Align2, Color32, FontId, Rect, Sense, vec2};
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+    ui.painter().rect_filled(bar, 9.0, palette().field);
+    let width = (bar.width() - 6.0) / names.len() as f32;
+    let mut clicked = None;
+    for (i, name) in names.iter().enumerate() {
+        let min = bar.min + vec2(3.0 + i as f32 * width, 3.0);
+        let rect = Rect::from_min_size(min, vec2(width, bar.height() - 6.0));
+        let resp = ui.interact(rect, ui.scope_id().with(name), Sense::click());
+        let (fill, color) = match (selected == i, resp.hovered()) {
+            (true, _) => (palette().accent, palette().on_accent),
+            (_, true) => (palette().card, palette().text),
+            _ => (Color32::TRANSPARENT, palette().muted),
+        };
+        ui.painter().rect_filled(rect, 7.0, fill);
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, name, FontId::proportional(13.0), color);
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
+    clicked
+}
+
+/// Tema oscuro común a las aplicaciones.
 pub fn dark_theme(ctx: &egui::Context) {
     use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle};
     ctx.set_theme(egui::Theme::Dark);
     ctx.all_styles_mut(|s| {
         let v = &mut s.visuals;
-        v.panel_fill = BG;
-        v.window_fill = BG;
-        v.extreme_bg_color = Color32::from_rgb(20, 21, 25);
-        v.selection.bg_fill = ACCENT.gamma_multiply(0.45);
+        v.panel_fill = palette().bg;
+        v.window_fill = palette().bg;
+        v.extreme_bg_color = palette().field;
+        v.selection.bg_fill = palette().hover;
+        v.faint_bg_color = palette().card;
+        v.weak_text_color = Some(palette().muted);
         v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-        v.hyperlink_color = ACCENT;
+        v.hyperlink_color = palette().highlight;
         for w in [
             &mut v.widgets.noninteractive,
             &mut v.widgets.inactive,
@@ -58,27 +86,28 @@ pub fn dark_theme(ctx: &egui::Context) {
             &mut v.widgets.active,
             &mut v.widgets.open,
         ] {
+            w.fg_stroke.color = palette().text;
+            w.bg_fill = palette().card;
+            w.weak_bg_fill = palette().hover;
+            w.bg_stroke.color = palette().border;
             w.corner_radius = CornerRadius::same(6);
         }
-        v.widgets.noninteractive.fg_stroke.color = TEXT;
-        v.widgets.inactive.fg_stroke.color = TEXT;
-        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(45, 47, 55);
-        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(58, 61, 71);
+        v.widgets.noninteractive.fg_stroke.color = palette().text;
+        v.widgets.inactive.fg_stroke.color = palette().text;
+        v.widgets.inactive.weak_bg_fill = palette().card;
+        // Casillas y guías de los deslizadores.
+        v.widgets.inactive.bg_fill = palette().card;
+        v.widgets.hovered.weak_bg_fill = palette().hover;
         s.animation_time = 0.0;
-        s.text_styles = [
-            (TextStyle::Heading, 18.0),
-            (TextStyle::Body, 14.0),
-            (TextStyle::Button, 14.0),
-            (TextStyle::Small, 11.5),
-        ]
-        .into_iter()
-        .map(|(k, size)| (k, FontId::new(size, FontFamily::Proportional)))
-        .chain([(TextStyle::Monospace, FontId::monospace(13.0))])
-        .collect();
+        s.text_styles =
+            [(TextStyle::Heading, 18.0), (TextStyle::Body, 14.0), (TextStyle::Button, 14.0), (TextStyle::Small, 11.5)]
+                .into_iter()
+                .map(|(k, size)| (k, FontId::new(size, FontFamily::Proportional)))
+                .chain([(TextStyle::Monospace, FontId::monospace(13.0))])
+                .collect();
     });
 }
 
-pub const BG: egui::Color32 = egui::Color32::from_rgb(30, 31, 37);
-pub const TEXT: egui::Color32 = egui::Color32::from_rgb(222, 224, 230);
-pub const MUTED: egui::Color32 = egui::Color32::from_rgb(146, 150, 163);
-pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(82, 153, 245);
+mod theme;
+pub use theme::*;
+pub mod settings;

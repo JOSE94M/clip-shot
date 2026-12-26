@@ -6,6 +6,8 @@ license.workspace = true
 description = "Ventana Wayland (wl_shm) + egui rasterizado por software"
 
 [dependencies]
+toml.workspace = true
+serde.workspace = true
 anyhow.workspace = true
 egui.workspace = true
 wayland-client.workspace = true

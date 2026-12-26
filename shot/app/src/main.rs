@@ -22,6 +22,7 @@ Asigna «shot-rs region» a un atajo (p. ej. Impr Pant) en los ajustes de tu esc
 Configuración: ~/.config/shot-rs/config.toml";
 
 fn main() -> Result<()> {
+    ui_kit::load_theme("shot-rs");
     let args: Vec<String> = std::env::args().skip(1).map(|a| a.trim_start_matches("--").to_owned()).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
@@ -58,13 +59,20 @@ fn config() -> Config {
 }
 
 fn region() -> Result<()> {
-    let config = config();
-    let mut overlay = Overlay::new(shot_capture::outputs(config.show_cursor)?, &config);
+    // Una segunda pulsación del atajo capturaría esta misma interfaz.
+    let lock = std::env::var_os("XDG_RUNTIME_DIR")
+        .and_then(|dir| std::fs::File::create(std::path::Path::new(&dir).join("shot-rs.lock")).ok());
+    if lock.as_ref().is_some_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))) {
+        return Ok(());
+    }
+    let initial = config();
+    let mut overlay = Overlay::new(shot_capture::outputs(initial.show_cursor)?, &initial);
     ui_kit::run(&mut overlay, Placement::EveryOutput, None)?;
+    drop(lock);
     match overlay.outcome() {
         Outcome::Cancel => Ok(()),
         Outcome::Copy(shot) => shot_export::copy(&picture(shot)),
-        Outcome::Save(shot) => save(&picture(shot), &config),
+        Outcome::Save(shot) => save(&picture(shot), &config()),
         Outcome::Pin(shot) => {
             let output = Some(shot.output.clone()).filter(|o| !o.is_empty());
             let (width, height) = shot.logical;

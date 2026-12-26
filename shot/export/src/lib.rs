@@ -80,7 +80,7 @@ pub fn serve_clipboard() -> Result<()> {
     let mut png = Vec::new();
     std::io::stdin().read_to_end(&mut png)?;
     let (tx, _events) = mpsc::channel::<ClipEvent>();
-    let clipboard = clip_wayland::WaylandClipboard::start(0, tx)?;
+    let clipboard = clip_wayland::WaylandClipboard::start(|| 0, tx)?;
     // Al perder el portapapeles se suelta el proveedor y, con él, `alive`.
     let (alive, lost) = mpsc::channel::<()>();
     let provider = move |_: &str| {
