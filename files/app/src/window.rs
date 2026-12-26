@@ -90,6 +90,8 @@ pub enum Action {
     Properties,
     /// Descomprimir lo elegido donde está.
     Extract,
+    /// Pregunta cómo comprimir lo elegido.
+    Compress,
     /// Montar un disco y abrirlo.
     Mount(Volume),
     Eject(Volume),
@@ -497,6 +499,12 @@ impl Files {
                 let waker = &self.waker;
                 self.extracting.extend(paths.into_iter().map(|p| Extraction::start(p, waker)));
             }
+            Action::Compress => {
+                let paths = self.selection();
+                if !paths.is_empty() {
+                    self.dialog = Some(Dialog::pack(paths));
+                }
+            }
             Action::Mount(volume) => {
                 self.notice = Some(format!("Abriendo «{}»…", volume.name));
                 self.mounting.push(background(&self.waker, move || usb::mount(&volume)));
@@ -816,7 +824,7 @@ impl Files {
                 }
                 None => {
                     let working = self.jobs.list.iter().any(|j| disk.mounts.iter().any(|m| j.touches(m)));
-                    if working || self.extracting.iter().any(|e| disk.has(&e.path)) {
+                    if working || self.extracting.iter().any(|e| e.paths.iter().any(|p| disk.has(p))) {
                         let what = if disk.remote { "desconectará" } else { "expulsará" };
                         self.notice = Some(format!("{name} se {what} al terminar lo que está en marcha."));
                     } else {
@@ -872,7 +880,7 @@ impl Files {
                 Ok(Some(made)) => {
                     let name = made.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     self.welcome(&[made], extraction.is_recent());
-                    format!("Extraído en «{name}».")
+                    format!("{} «{name}».", extraction.verb)
                 }
                 Ok(None) => "Cancelado.".into(),
                 Err(e) => format!("{e:#}."),
@@ -1526,6 +1534,9 @@ impl Files {
         }
         if self.jobs.trashed(&item.path).is_none() && self.selection().iter().all(|p| extract::can(p)) {
             out.push(("Extraer aquí", "", Action::Extract));
+        }
+        if self.jobs.trashed(&item.path).is_none() {
+            out.push(("Comprimir…", "", Action::Compress));
         }
         if self.tab().search.is_some() && !many {
             out.insert(0, ("Ver en su carpeta", "", Action::Reveal(item.path.clone())));

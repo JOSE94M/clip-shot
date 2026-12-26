@@ -11,6 +11,7 @@ mod jobs;
 mod look;
 mod net;
 mod open;
+mod pack;
 mod pane;
 mod place;
 mod places;

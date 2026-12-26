@@ -528,6 +528,9 @@ fn capturas_de_operaciones() {
     s.app.apply(Action::Properties, 0.0);
     save(&mut s, "propiedades");
     s.key(NONE, Key::Escape);
+    s.app.apply(Action::Compress, 0.0);
+    save(&mut s, "comprimir");
+    s.key(NONE, Key::Escape);
     let item = Item { path: s.root.join("1.txt"), kind: Kind::Text, side: false };
     s.app.apply(Action::Menu(item, pos2(560.0, 300.0)), 0.0);
     save(&mut s, "menu-archivo");
@@ -835,6 +838,59 @@ fn extraer_deja_elegido_lo_extraido() {
     s.app.apply(Action::Extract, 0.0);
     s.settle();
     assert!(s.notice().contains("dañado"), "{}", s.notice());
+}
+
+#[test]
+fn comprimir_pregunta_el_nombre_y_deja_elegido_el_archivo() {
+    let mut s = Screen::with_files("comprimir");
+    fs::write(s.root.join("1.zip"), "ya estaba").unwrap();
+    s.key(CTRL, Key::R);
+    s.pick("1.txt");
+    let item = Item { path: s.root.join("1.txt"), kind: Kind::Text, side: false };
+    assert!(s.app.options(Some(item)).iter().any(|(name, ..)| *name == "Comprimir…"));
+    s.app.apply(Action::Compress, 0.0);
+    s.settle();
+    // El nombre propuesto está libre; uno cogido no se acepta.
+    assert!(matches!(&s.app.dialog, Some(Dialog::Pack { text, .. }) if text == "1 (2)"));
+    s.write("1");
+    s.key(NONE, Key::Enter);
+    assert!(matches!(&s.app.dialog, Some(Dialog::Pack { error, .. }) if error.contains("Ya hay algo")));
+    s.write("copia.zip");
+    s.key(NONE, Key::Enter);
+    s.settle();
+    assert_eq!(s.notice(), "Comprimido en «copia.zip».");
+    assert_eq!(s.chosen(), ["copia.zip"]);
+    // Varios a la vez, con otro formato, y vuelven a salir.
+    s.key(SHIFT, Key::PageUp);
+    let many = s.chosen().len();
+    assert!(many > 2);
+    s.app.apply(Action::Compress, 0.0);
+    s.settle();
+    let Some(Dialog::Pack { format, .. }) = &mut s.app.dialog else { panic!() };
+    *format = crate::pack::Format::TarGz;
+    s.write("todo");
+    s.key(NONE, Key::Enter);
+    s.settle();
+    s.expect("", "-");
+    assert_eq!(s.chosen(), ["todo.tar.gz"]);
+    s.app.apply(Action::Extract, 0.0);
+    s.settle();
+    assert_eq!(s.chosen(), ["todo"]);
+    assert_eq!(fs::read_dir(s.root.join("todo")).unwrap().count(), many);
+    assert_eq!(fs::read_to_string(s.root.join("1.zip")).unwrap(), "ya estaba");
+    // Lo que no se puede leer se dice y no deja nada a medias.
+    fs::set_permissions(s.root.join("2.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+    s.pick("2.txt");
+    s.app.apply(Action::Compress, 0.0);
+    s.settle();
+    s.key(NONE, Key::Enter);
+    s.settle();
+    assert_eq!(s.notice(), "No se puede leer «2.txt».");
+    assert!(!s.root.join("2.zip").exists());
+    s.app.apply(Action::Compress, 0.0);
+    s.settle();
+    s.key(NONE, Key::Escape);
+    assert!(s.app.dialog.is_none() && s.app.extracting.is_empty());
 }
 
 #[test]

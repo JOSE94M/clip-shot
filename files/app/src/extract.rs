@@ -13,7 +13,7 @@ use std::{
     io::{Read, Seek},
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -65,8 +65,13 @@ pub fn can(path: &Path) -> bool {
     kind(path).is_some()
 }
 
+/// Algo que se está extrayendo o comprimiendo.
 pub struct Extraction {
-    pub path: PathBuf,
+    /// Lo que lee y dónde escribe.
+    pub paths: Vec<PathBuf>,
+    pub title: String,
+    /// Qué decir al acabar: «Extraído en».
+    pub verb: &'static str,
     /// En tanto por mil.
     done: Arc<AtomicU32>,
     cancel: Arc<AtomicBool>,
@@ -76,18 +81,25 @@ pub struct Extraction {
 
 impl Extraction {
     pub fn start(path: PathBuf, waker: &Waker) -> Self {
+        let title = format!("Extrayendo «{}»", path.file_name().unwrap_or_default().to_string_lossy());
+        Self::new(vec![path.clone()], title, "Extraído en", waker, move |done, cancel| extract(&path, done, cancel))
+    }
+
+    pub fn new(
+        paths: Vec<PathBuf>,
+        title: String,
+        verb: &'static str,
+        waker: &Waker,
+        work: impl FnOnce(&AtomicU32, &AtomicBool) -> Result<PathBuf> + Send + 'static,
+    ) -> Self {
         let (done, cancel) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(false)));
-        let (file, part, stop) = (path.clone(), done.clone(), cancel.clone());
-        let result = background(waker, move || extract(&file, &part, &stop));
-        Self { path, done, cancel, result, started: Instant::now() }
+        let (part, stop) = (done.clone(), cancel.clone());
+        let result = background(waker, move || work(&part, &stop));
+        Self { paths, title, verb, done, cancel, result, started: Instant::now() }
     }
 
     pub fn fraction(&self) -> f32 {
         self.done.load(Ordering::Relaxed) as f32 / 1000.0
-    }
-
-    pub fn title(&self) -> String {
-        format!("Extrayendo «{}»", self.path.file_name().unwrap_or_default().to_string_lossy())
     }
 
     pub fn is_shown(&self) -> bool {
@@ -102,7 +114,7 @@ impl Extraction {
         self.cancel.store(true, Ordering::Relaxed);
     }
 
-    /// Lo extraído, una vez. `None` dentro si se ha parado.
+    /// Lo que ha salido, una vez. `None` dentro si se ha parado.
     pub fn finished(&self) -> Option<Result<Option<PathBuf>>> {
         let result = self.result.try_recv().ok()?;
         Some(if result.is_err() && self.cancel.load(Ordering::Relaxed) { Ok(None) } else { result.map(Some) })
@@ -118,12 +130,20 @@ fn extract(path: &Path, done: &AtomicU32, cancel: &AtomicBool) -> Result<PathBuf
     let (tool, stem) = kind(path).context("No se sabe extraer este tipo de archivo")?;
     let path = path.canonicalize().context("El archivo ya no existe")?;
     let dir = path.parent().context("El archivo no está en ninguna carpeta")?;
+    beside(dir, ".extrayendo", |temp| {
+        run(tool, &path, &stem, temp, done, cancel)?;
+        place(temp, dir, &stem)
+    })
+}
+
+/// Trabaja en una carpeta oculta dentro de `dir`, que después no queda.
+pub fn beside<T>(dir: &Path, name: &str, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     let temp = free(|n| {
-        let temp = dir.join(format!(".extrayendo-{}-{n}", std::process::id()));
+        let temp = dir.join(format!("{name}-{}-{n}", std::process::id()));
         fs::create_dir(&temp).map(|_| temp)
     })
     .context("No se puede escribir en esta carpeta")?;
-    let result = run(tool, &path, &stem, &temp, done, cancel).and_then(|_| place(&temp, dir, &stem));
+    let result = work(&temp);
     if temp.exists() && fs::remove_dir_all(&temp).is_err() {
         // Puede traer carpetas en las que ni su dueño puede escribir.
         open_up(&temp);
@@ -164,9 +184,10 @@ fn run(tool: Tool, path: &Path, stem: &str, temp: &Path, done: &AtomicU32, cance
             command.arg("-dc").stdin(file.try_clone()?).stdout(out);
         }
         // Estas saltan por el archivo, pero dicen el tanto por ciento. Sin
-        // contraseña, que si no la pedirían por una terminal que no hay.
+        // contraseña, que si no la pedirían por una terminal que no hay, y con
+        // los enlaces como `../a`: a través de ellos tampoco se sale de aquí.
         Tool::Seven => {
-            command.args(["x", "-y", "-p", "-bsp1", "-bso0", "-spd", "--"]).arg(path).stdin(Stdio::null()).stdout(Stdio::piped());
+            command.args(["x", "-y", "-p", "-bsp1", "-bso0", "-spd", "-snld", "--"]).arg(path).stdin(Stdio::null()).stdout(Stdio::piped());
             talks = true;
         }
         Tool::Rar => {
@@ -177,20 +198,53 @@ fn run(tool: Tool, path: &Path, stem: &str, temp: &Path, done: &AtomicU32, cance
     if matches!(tool, Tool::Tar(_)) {
         command.stdout(Stdio::null());
     }
-    command.current_dir(temp).stderr(Stdio::piped()).env("LC_ALL", "C.UTF-8").process_group(0);
-    let mut child = match confine::writing_in(command, temp)? {
+    command.current_dir(temp);
+    let child = match launch(command, temp)? {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("Falta el programa «{name}». Se instala con: sudo apt install {package}"),
         other => other.with_context(|| format!("No se pudo abrir «{name}»"))?,
     };
 
+    let hear = |text: &str| {
+        if let Some(part) = percent(text) {
+            done.store(part * 10, Ordering::Relaxed);
+        }
+    };
+    let (status, said) = watch(child, cancel, hear, || {
+        if !talks && let Ok(at) = file.stream_position() {
+            done.store((at * 1000 / size).min(1000) as u32, Ordering::Relaxed);
+        }
+    })?;
+    // 7z acaba con 1 si solo hay avisos.
+    if status.success() || (tool == Tool::Seven && status.code() == Some(1)) {
+        return Ok(());
+    }
+    let lower = said.to_lowercase();
+    if lower.contains("password") || lower.contains("encrypted") {
+        bail!("Tiene contraseña, y eso todavía no se puede extraer desde aquí");
+    }
+    if lower.contains("dangerous link") {
+        bail!("Tiene enlaces a sitios de fuera y no se puede extraer entero");
+    }
+    if lower.contains("no space left") {
+        bail!("No queda sitio en el disco");
+    }
+    let why = said.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no dice por qué");
+    bail!("El archivo está dañado o no se puede extraer ({name}: {why})");
+}
+
+/// Lanza la orden sin que pueda escribir fuera de `temp`.
+pub fn launch(mut command: Command, temp: &Path) -> Result<std::io::Result<Child>> {
+    command.stderr(Stdio::piped()).env("LC_ALL", "C.UTF-8").process_group(0);
+    confine::writing_in(command, temp)
+}
+
+/// Espera a que acabe o a que se pare. `hear` recibe lo que dice, y `each` se
+/// llama cada poco. Devuelve cómo ha acabado y de qué se ha quejado.
+pub fn watch(mut child: Child, cancel: &AtomicBool, hear: impl FnMut(&str) + Send, mut each: impl FnMut()) -> Result<(ExitStatus, String)> {
     let (out, err) = (child.stdout.take(), child.stderr.take());
-    let (status, said) = std::thread::scope(|s| {
+    let ended = std::thread::scope(|s| {
         if let Some(out) = out {
-            s.spawn(move || listen(out, |text| {
-                if let Some(part) = percent(text) {
-                    done.store(part * 10, Ordering::Relaxed);
-                }
-            }));
+            s.spawn(move || listen(out, hear));
         }
         let said = s.spawn(move || {
             let mut said = String::new();
@@ -213,27 +267,13 @@ fn run(tool: Tool, path: &Path, stem: &str, temp: &Path, done: &AtomicU32, cance
                 kill(&mut child);
                 break child.wait()?;
             }
-            if !talks && let Ok(at) = file.stream_position() {
-                done.store((at * 1000 / size).min(1000) as u32, Ordering::Relaxed);
-            }
+            each();
             std::thread::sleep(Duration::from_millis(20));
         };
         anyhow::Ok((status, said.join().unwrap_or_default()))
     })?;
     ensure!(!cancel.load(Ordering::Relaxed), "Se ha parado");
-    // 7z acaba con 1 si solo hay avisos.
-    if status.success() || (tool == Tool::Seven && status.code() == Some(1)) {
-        return Ok(());
-    }
-    let lower = said.to_lowercase();
-    if lower.contains("password") || lower.contains("encrypted") {
-        bail!("Tiene contraseña, y eso todavía no se puede extraer desde aquí");
-    }
-    if lower.contains("no space left") {
-        bail!("No queda sitio en el disco");
-    }
-    let why = said.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no dice por qué");
-    bail!("El archivo está dañado o no se puede extraer ({name}: {why})");
+    Ok(ended)
 }
 
 fn kill(child: &mut Child) {
@@ -251,15 +291,15 @@ fn listen(mut from: impl Read, mut hear: impl FnMut(&str)) {
 }
 
 /// El último «37%» de un texto.
-fn percent(text: &str) -> Option<u32> {
+pub fn percent(text: &str) -> Option<u32> {
     let before = &text[..text.rfind('%')?];
     let start = before.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + before[i..].chars().next().map_or(1, char::len_utf8));
     before[start..].parse().ok().filter(|p| *p <= 100)
 }
 
-/// Pasa lo extraído a su sitio: tal cual si es una sola cosa, o en una carpeta
+/// Pasa lo hecho a su sitio: tal cual si es una sola cosa, o en una carpeta
 /// con el nombre del archivo.
-fn place(temp: &Path, dir: &Path, stem: &str) -> Result<PathBuf> {
+pub fn place(temp: &Path, dir: &Path, stem: &str) -> Result<PathBuf> {
     let mut entries = fs::read_dir(temp)?.flatten();
     let first = entries.next().context("El archivo está vacío")?;
     let (from, name) = match entries.next() {

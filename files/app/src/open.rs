@@ -396,7 +396,7 @@ fn split(exec: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn find_program(name: &str) -> Option<PathBuf> {
+pub fn find_program(name: &str) -> Option<PathBuf> {
     let runs = |p: &PathBuf| {
         use std::os::unix::fs::PermissionsExt;
         fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)

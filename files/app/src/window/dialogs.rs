@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     jobs::{Amount, Job, Stop, count},
+    pack::{self, Format},
     view::{size, thousands},
 };
 use files_ops::Decision;
@@ -59,6 +60,8 @@ impl Counting {
 pub enum Dialog {
     /// Escribir el nombre de una carpeta nueva, o el que tendrá `old`.
     Name { dir: PathBuf, old: Option<PathBuf>, text: String, ready: bool, error: String },
+    /// El nombre va sin la terminación, que la pone el formato.
+    Pack { dir: PathBuf, paths: Vec<PathBuf>, text: String, format: Format, ready: bool, error: String },
     Delete { paths: Vec<PathBuf>, inside: Counting },
     Properties { title: String, lines: Vec<(&'static str, String)>, inside: Counting },
     /// Se quiere cerrar con algo en marcha; `leaving`, desde cuándo se está parando.
@@ -76,6 +79,21 @@ impl Dialog {
         let text = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let dir = path.parent().unwrap_or(&path).to_path_buf();
         Self::Name { dir, old: Some(path), text, ready: false, error: String::new() }
+    }
+
+    /// Queda junto a lo primero que se eligió.
+    pub fn pack(paths: Vec<PathBuf>) -> Self {
+        let dir = paths[0].parent().unwrap_or(&paths[0]).to_path_buf();
+        let name = match &paths[..] {
+            [path] if net::ask(path, Path::is_dir).unwrap_or(false) => path.file_name(),
+            [path] => path.file_stem(),
+            _ => dir.file_name(),
+        };
+        let name = name.map_or("Archivos".into(), |n| n.to_string_lossy().into_owned());
+        let names = std::iter::once(name.clone()).chain((2..).map(|n| format!("{name} ({n})")));
+        let taken = |n: &String| Format::ALL.iter().any(|f| exists(&dir.join(format!("{n}{}", f.end()))));
+        let text = names.into_iter().find(|n| !taken(n)).unwrap();
+        Self::Pack { dir, paths, text, format: Format::Zip, ready: false, error: String::new() }
     }
 
     pub fn delete(paths: Vec<PathBuf>, waker: &Waker) -> Self {
@@ -219,28 +237,12 @@ impl Files {
                 modal(ui, full, "nombre", vec2(480.0, 196.0), pal, |ui, rect| {
                     ui.heading(title);
                     ui.add_space(8.0);
-                    let id = Id::unique("nombre nuevo");
-                    let edit = egui::TextEdit::singleline(text).id(id).font(FontId::proportional(15.0));
-                    let r = ui.add_sized([rect.width(), 38.0], edit.margin(vec2(10.0, 9.0)));
-                    if !std::mem::replace(ready, true) {
-                        r.request_focus();
-                        // Lo normal es cambiar el nombre y dejar la extensión.
+                    // Lo normal es cambiar el nombre y dejar la extensión.
+                    let stem = || {
                         let file = old.as_ref().filter(|p| !net::ask(p, Path::is_dir).unwrap_or(false));
-                        let stem = file.and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().chars().count());
-                        let range = egui::text::CCursorRange::two(
-                            egui::text::CCursor::new(0),
-                            egui::text::CCursor::new(stem.unwrap_or(text.chars().count())),
-                        );
-                        let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-                        state.cursor.set_char_range(Some(range));
-                        state.store(ui.ctx(), id);
-                        ui.ctx().request_repaint();
-                    }
-                    if r.changed() {
-                        error.clear();
-                    }
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(error.as_str()).size(13.0).color(pal.highlight));
+                        file.and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().chars().count())
+                    };
+                    name_field(ui, rect.width(), text, ready, error, stem, pal);
                     pressed = buttons(ui, rect, pal, &[("Cancelar", None), (verb, Some(pal.accent))]);
                 });
                 if pressed == Some(0) {
@@ -268,6 +270,47 @@ impl Files {
                     },
                 }
                 false
+            }
+            Dialog::Pack { dir, paths, text, format, ready, error } => {
+                let mut pressed = None;
+                modal(ui, full, "comprimir", vec2(520.0, 268.0), pal, |ui, rect| {
+                    let what = match &paths[..] {
+                        [one] => format!("«{}»", one.file_name().unwrap_or_default().to_string_lossy()),
+                        _ => items(paths.len()),
+                    };
+                    ui.add(egui::Label::new(RichText::new(format!("Comprimir {what}")).heading()).truncate());
+                    ui.add_space(8.0);
+                    name_field(ui, rect.width(), text, ready, error, || None, pal);
+                    let now = Format::ALL.iter().position(|f| f == format).unwrap_or(0);
+                    if let Some(i) = ui_kit::tabs(ui, &Format::ALL.map(Format::end), now) {
+                        *format = Format::ALL[i];
+                        error.clear();
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format.hint()).size(13.0).color(pal.muted));
+                    pressed = buttons(ui, rect, pal, &[("Cancelar", None), ("Comprimir", Some(pal.accent))]);
+                });
+                if pressed == Some(0) {
+                    return false;
+                }
+                if pressed.is_none() && !enter {
+                    return true;
+                }
+                let name = text.trim();
+                // Quien la escriba no la quiere dos veces.
+                let name = name.strip_suffix(format.end()).unwrap_or(name);
+                let full = if name.is_empty() { String::new() } else { format!("{name}{}", format.end()) };
+                match check_name(dir, &full, None) {
+                    Err(why) => {
+                        *error = why.into();
+                        *ready = false;
+                        true
+                    }
+                    Ok(to) => {
+                        self.extracting.push(pack::start(std::mem::take(paths), to, *format, &self.waker));
+                        false
+                    }
+                }
             }
             Dialog::Delete { paths, inside } => {
                 let name = |p: &PathBuf| format!("«{}»", p.file_name().unwrap_or_default().to_string_lossy());
@@ -318,7 +361,7 @@ impl Files {
                 }
                 // Una red caída puede no soltar nunca lo que se le ha pedido.
                 let stuck = leaving.is_some_and(|since| since.elapsed() > GIVE_UP);
-                if stuck && self.jobs.running().all(Job::is_remote) && self.extracting.iter().all(|e| net::is_remote(&e.path)) {
+                if stuck && self.jobs.running().all(Job::is_remote) && self.extracting.iter().all(|e| e.paths.iter().any(|p| net::is_remote(p))) {
                     self.done = true;
                     return false;
                 }
@@ -326,7 +369,7 @@ impl Files {
                 modal(ui, full, "cerrar", vec2(520.0, 216.0), pal, |ui, rect| {
                     ui.heading(if leaving.is_some() { "Parando…" } else { "Todavía hay algo en marcha" });
                     ui.add_space(10.0);
-                    let titles = self.jobs.running().map(Job::title).chain(self.extracting.iter().map(Extraction::title));
+                    let titles = self.jobs.running().map(Job::title).chain(self.extracting.iter().map(|e| e.title.clone()));
                     for title in titles.take(2) {
                         ui.add(egui::Label::new(title).truncate());
                     }
@@ -449,7 +492,7 @@ impl Files {
             }
         }
         for (extraction, (i, rect)) in self.extracting.iter().filter(|e| e.is_shown()).zip(&mut rows) {
-            if show_job(ui, rect, i, &extraction.title(), extraction.fraction(), None, pal).is_some() {
+            if show_job(ui, rect, i, &extraction.title, extraction.fraction(), None, pal).is_some() {
                 extraction.cancel();
             }
         }
@@ -488,6 +531,28 @@ fn show_job(ui: &Ui, rect: Rect, i: usize, title: &str, part: f32, paused: Optio
     p.rect_filled(bar, 2.5, pal.hover);
     p.rect_filled(bar.with_max_x(bar.left() + bar.width() * part), 2.5, pal.accent);
     press
+}
+
+/// Un nombre para escribir, con su error debajo. La primera vez quedan elegidas
+/// las letras que diga `chosen`, o todas.
+fn name_field(ui: &mut Ui, width: f32, text: &mut String, ready: &mut bool, error: &mut String, chosen: impl Fn() -> Option<usize>, pal: &Palette) {
+    let id = Id::unique("nombre nuevo");
+    let edit = egui::TextEdit::singleline(text).id(id).font(FontId::proportional(15.0));
+    let r = ui.add_sized([width, 38.0], edit.margin(vec2(10.0, 9.0)));
+    if !std::mem::replace(ready, true) {
+        r.request_focus();
+        let last = chosen().unwrap_or(text.chars().count());
+        let range = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(last));
+        let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        state.cursor.set_char_range(Some(range));
+        state.store(ui.ctx(), id);
+        ui.ctx().request_repaint();
+    }
+    if r.changed() {
+        error.clear();
+    }
+    ui.add_space(4.0);
+    ui.label(RichText::new(error.as_str()).size(13.0).color(pal.highlight));
 }
 
 /// Botones abajo a la derecha; los que llevan color, rellenos. Devuelve el pulsado.
