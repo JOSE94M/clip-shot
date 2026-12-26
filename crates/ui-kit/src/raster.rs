@@ -25,6 +25,7 @@ struct Texture {
     width: usize,
     height: usize,
     pixels: Vec<Color32>,
+    opaque: bool,
 }
 
 /// Guarda las texturas de un contexto de egui y pinta sus mallas.
@@ -41,11 +42,14 @@ impl Painter {
                 let [w, h] = img.resolution();
                 match d.pos {
                     None => {
-                        let tex = Texture { width: w, height: h, pixels: img.pixels().to_vec() };
+                        let pixels = img.pixels().to_vec();
+                        let opaque = pixels.iter().all(|p| p.a() == 255);
+                        let tex = Texture { width: w, height: h, pixels, opaque };
                         self.textures.insert(*id, tex);
                     }
                     Some([x, y]) => {
                         let Some(tex) = self.textures.get_mut(id) else { continue };
+                        tex.opaque = false;
                         for row in 0..h {
                             let at = (y + row) * tex.width + x;
                             tex.pixels[at..at + w].copy_from_slice(&img.pixels()[row * w..(row + 1) * w]);
@@ -54,13 +58,30 @@ impl Painter {
                 }
             }
         }
-        for prim in prims {
-            if let Primitive::Mesh(mesh) = &prim.primitive
-                && let Some(tex) = self.textures.get(&mesh.texture_id)
-            {
-                draw_mesh(canvas, mesh, prim.clip_rect, tex, scale);
+        // Una ventana grande se pinta por franjas, cada una en su hilo.
+        let bands = if canvas.pixels.len() >= BIG { BANDS } else { 1 };
+        let rows = canvas.height.div_ceil(bands).max(1);
+        let textures = &self.textures;
+        std::thread::scope(|s| {
+            let size = (canvas.width, canvas.height);
+            let mut parts = canvas.pixels.chunks_mut((rows * canvas.width).max(1)).enumerate().map(|(i, pixels)| {
+                let mut band = Band { size, top: i * rows, bottom: (i * rows + rows).min(size.1), pixels };
+                move || {
+                    for prim in prims {
+                        if let Primitive::Mesh(mesh) = &prim.primitive
+                            && let Some(tex) = textures.get(&mesh.texture_id)
+                        {
+                            draw_mesh(&mut band, mesh, prim.clip_rect, tex, scale);
+                        }
+                    }
+                }
+            });
+            let first = parts.next();
+            parts.for_each(|paint| drop(s.spawn(paint)));
+            if let Some(mut paint) = first {
+                paint();
             }
-        }
+        });
         for id in &delta.free {
             self.textures.remove(id);
         }
@@ -69,30 +90,42 @@ impl Painter {
     }
 }
 
+/// Píxeles a partir de los que compensa repartir (algo menos que 1280×880).
+const BIG: usize = 1_000_000;
+const BANDS: usize = 4;
+
+/// Filas `top..bottom` de un lienzo de `size`.
+struct Band<'a> {
+    size: (usize, usize),
+    top: usize,
+    bottom: usize,
+    pixels: &'a mut [Color32],
+}
+
 /// Límites de recorte en píxeles: `[x0, y0, x1, y1)`.
 type Clip = [i32; 4];
 
-fn draw_mesh(canvas: &mut Canvas, mesh: &Mesh, clip: Rect, tex: &Texture, scale: f32) {
+fn draw_mesh(band: &mut Band, mesh: &Mesh, clip: Rect, tex: &Texture, scale: f32) {
     let px = |v: f32, max: usize| ((v * scale).round() as i32).clamp(0, max as i32);
     let clip = [
-        px(clip.min.x, canvas.width),
-        px(clip.min.y, canvas.height),
-        px(clip.max.x, canvas.width),
-        px(clip.max.y, canvas.height),
+        px(clip.min.x, band.size.0),
+        px(clip.min.y, band.size.1).max(band.top as i32),
+        px(clip.max.x, band.size.0),
+        px(clip.max.y, band.size.1).min(band.bottom as i32),
     ];
     if clip[0] >= clip[2] || clip[1] >= clip[3] {
         return;
     }
     // La fuente se pinta a escala 1:1; el resto de texturas se interpolan.
     let smooth = mesh.texture_id != TextureId::default();
-    for tri in mesh.indices.chunks_exact(3) {
+    for tri in mesh.indices.as_chunks::<3>().0 {
         let v = [0, 1, 2].map(|i| {
             let mut v = mesh.vertices[tri[i] as usize];
             v.pos.x *= scale;
             v.pos.y *= scale;
             v
         });
-        draw_triangle(canvas, &v, clip, tex, smooth);
+        draw_triangle(band, &v, clip, tex, smooth);
     }
 }
 
@@ -114,7 +147,7 @@ fn blend(dst: &mut Color32, src: Color32) {
     }
 }
 
-fn draw_triangle(canvas: &mut Canvas, v: &[Vertex; 3], clip: Clip, tex: &Texture, smooth: bool) {
+fn draw_triangle(band: &mut Band, v: &[Vertex; 3], clip: Clip, tex: &Texture, smooth: bool) {
     let [a, b, c] = [v[0].pos, v[1].pos, v[2].pos];
     let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
     if area == 0.0 || !area.is_finite() {
@@ -172,8 +205,8 @@ fn draw_triangle(canvas: &mut Canvas, v: &[Vertex; 3], clip: Clip, tex: &Texture
         if x0 >= x1 {
             continue;
         }
-        let row = y as usize * canvas.width;
-        let span = &mut canvas.pixels[row + x0 as usize..row + x1 as usize];
+        let row = (y as usize - band.top) * band.size.0;
+        let span = &mut band.pixels[row + x0 as usize..row + x1 as usize];
         if let Some(color) = flat_color {
             if color.a() == 255 {
                 span.fill(color);
@@ -184,6 +217,13 @@ fn draw_triangle(canvas: &mut Canvas, v: &[Vertex; 3], clip: Clip, tex: &Texture
         }
         let cx = x0 as f32 + 0.5;
         let mut val = attrs.map(|(base, dx, dy)| base + dx * cx + dy * cy);
+        if smooth && uniform && v[0].color == Color32::WHITE && tex.opaque && texel.is_none() {
+            let [(_, du, _), (_, dv, _)] = [attrs[0], attrs[1]];
+            if let Some(row) = exact_row(tex, [val[0], val[1]], [du, dv], span.len()) {
+                span.copy_from_slice(row);
+                continue;
+            }
+        }
         for d in span {
             let color = if uniform {
                 v[0].color
@@ -196,6 +236,26 @@ fn draw_triangle(canvas: &mut Canvas, v: &[Vertex; 3], clip: Clip, tex: &Texture
             }
         }
     }
+}
+
+/// Los píxeles de la imagen que caen justo en este tramo, si se pinta a tamaño
+/// real: copiarlos cuesta mucho menos que interpolarlos uno a uno.
+fn exact_row(tex: &Texture, uv: [f32; 2], step: [f32; 2], len: usize) -> Option<&[Color32]> {
+    let (w, h) = (tex.width as f32, tex.height as f32);
+    let (x, y) = (uv[0] * w - 0.5, uv[1] * h - 0.5);
+    let last = (len - 1) as f32;
+    let (x_end, y_end) = (x + step[0] * w * last, y + step[1] * h * last);
+    let (col, row) = (x.round(), y.round());
+    // Una décima de píxel de error no se ve.
+    let near = |a: f32, b: f32| (a - b).abs() < 0.1;
+    if !(near(x, col) && near(x_end, col + last) && near(y, row) && near(y_end, row)) || col < 0.0 || row < 0.0 {
+        return None;
+    }
+    let (col, row) = (col as usize, row as usize);
+    if col + len > tex.width || row >= tex.height {
+        return None;
+    }
+    Some(&tex.pixels[row * tex.width + col..][..len])
 }
 
 #[inline]
@@ -234,7 +294,7 @@ fn lerp(a: Color32, b: Color32, t: u32) -> Color32 {
     const HALF: u32 = 0x0080_0080;
     let (a, b) = (u32::from_le_bytes(a.to_array()), u32::from_le_bytes(b.to_array()));
     let even = ((a & MASK) * (256 - t) + (b & MASK) * t + HALF) >> 8 & MASK;
-    let odd = (a >> 8 & MASK) * (256 - t) + (b >> 8 & MASK) * t + HALF & !MASK;
+    let odd = ((a >> 8 & MASK) * (256 - t) + (b >> 8 & MASK) * t + HALF) & !MASK;
     let [r, g, b, a] = (even | odd).to_le_bytes();
     Color32::from_rgba_premultiplied(r, g, b, a)
 }
@@ -262,6 +322,46 @@ mod tests {
         let (a, b) = (Color32::from_rgba_premultiplied(255, 0, 255, 255), Color32::from_rgba_premultiplied(255, 200, 0, 255));
         assert_eq!((lerp(a, b, 0), lerp(a, a, 255)), (a, a));
         assert_eq!(lerp(a, b, 128).to_array(), [255, 100, 128, 255]);
+    }
+
+    #[test]
+    fn por_franjas_sale_lo_mismo_que_de_una_vez() {
+        let mut mesh = Mesh::default();
+        for i in 0..40 {
+            let (x, y) = (i as f32 * 37.3, i as f32 * 21.7);
+            let color = Color32::from_rgba_premultiplied(90, i as u8 * 3, 40, 160);
+            mesh.add_colored_rect(Rect::from_min_max(pos2(x, y), pos2(x + 300.5, y + 260.2)), color);
+        }
+        let texture = Texture { width: 1, height: 1, pixels: vec![Color32::WHITE], opaque: true };
+        let size = 1024;
+        let mut whole = vec![Color32::BLACK; size * size];
+        let mut band = Band { size: (size, size), top: 0, bottom: size, pixels: &mut whole };
+        draw_mesh(&mut band, &mesh, Rect::EVERYTHING, &texture, 1.0);
+        assert!(size * size >= BIG);
+        assert!(paint_mesh(mesh, size) == whole);
+    }
+
+    #[test]
+    fn a_tamano_real_la_imagen_sale_identica() {
+        let color = |x: usize, y: usize| Color32::from_rgb(x as u8 * 9, y as u8 * 11, 77);
+        let image: Vec<_> = (0..20 * 15).map(|i| color(i % 20, i / 20)).collect();
+        let id = TextureId::User(1);
+        let mut delta = TexturesDelta::default();
+        delta.push(id, ImageDelta::full(ColorImage::new([20, 15], image), Default::default()));
+        let mut mesh = Mesh::with_texture(id);
+        mesh.add_rect_with_uv(
+            Rect::from_min_size(pos2(6.0, 4.0), egui::vec2(20.0, 15.0)),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        let mut pixels = vec![Color32::BLACK; 32 * 32];
+        let prim = ClippedPrimitive { clip_rect: Rect::EVERYTHING, primitive: Primitive::Mesh(mesh) };
+        Painter::default().paint(&mut Canvas { width: 32, height: 32, pixels: &mut pixels }, &[prim], delta, 1.0);
+        for (i, got) in pixels.iter().enumerate() {
+            let (x, y) = (i % 32, i / 32);
+            let inside = (6..26).contains(&x) && (4..19).contains(&y);
+            assert_eq!(*got, if inside { color(x - 6, y - 4) } else { Color32::BLACK }, "({x},{y})");
+        }
     }
 
     #[test]

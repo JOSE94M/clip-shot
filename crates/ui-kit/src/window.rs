@@ -8,12 +8,13 @@ use crate::{
 use anyhow::{Context as _, Result, bail};
 use egui::{Color32, CursorIcon, Event, Pos2, Rect, pos2, vec2};
 use rustix::{
-    event::{PollFd, PollFlags, Timespec, poll},
+    event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll},
     fs::{MemfdFlags, ftruncate, memfd_create},
     mm::{MapFlags, ProtFlags, mmap, munmap},
 };
 use std::{
     os::fd::{AsFd, BorrowedFd},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use wayland_client::{
@@ -106,6 +107,10 @@ pub trait App {
         None
     }
     fn finished(&self) -> bool;
+    /// Hasta dónde se puede encoger una `Toplevel`. De fábrica, nada.
+    fn min_size(&self) -> Option<(u32, u32)> {
+        None
+    }
     /// Posición de una ventana `Floating`, en puntos.
     fn position(&self) -> (i32, i32) {
         (0, 0)
@@ -177,6 +182,8 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
         }
         _ => vec![None],
     };
+    // Con `Context::request_repaint`, otros hilos despiertan la ventana.
+    let wake = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?);
     for target in targets {
         let win = st.windows.len();
         let surface = compositor.create_surface(&qh, win);
@@ -216,7 +223,8 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
                     size = (*width, *height);
                     top.set_title(title.clone());
                     top.set_app_id(app_id.clone());
-                    top.set_min_size(*width as i32, *height as i32);
+                    let min = app.min_size().unwrap_or(size);
+                    top.set_min_size(min.0 as i32, min.1 as i32);
                     if let Ok(deco) = globals.bind::<ZxdgDecorationManagerV1, _, _>(&qh, 1..=1, ()) {
                         let d = deco.get_toplevel_decoration(&top, &qh, ());
                         d.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
@@ -234,6 +242,13 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
 
         let ctx = egui::Context::default();
         crate::dark_theme(&ctx);
+        let (waker, here) = (wake.clone(), std::thread::current().id());
+        ctx.set_request_repaint_callback(move |_| {
+            // Lo que se pide al dibujar ya sale en `repaint_delay`.
+            if std::thread::current().id() != here {
+                let _ = rustix::io::write(&*waker, &1u64.to_ne_bytes());
+            }
+        });
         app.opened(win, &target.map(|i| st.outputs[i].1.clone()).unwrap_or_default());
         st.windows.push(Window {
             surface,
@@ -319,7 +334,7 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
             Timespec { tv_sec: d.as_secs() as _, tv_nsec: d.subsec_nanos() as _ }
         });
         let wl_fd = guard.connection_fd();
-        let mut fds = vec![PollFd::new(&wl_fd, PollFlags::IN)];
+        let mut fds = vec![PollFd::new(&wl_fd, PollFlags::IN), PollFd::new(&*wake, PollFlags::IN)];
         if let Some(fd) = &cancel {
             fds.push(PollFd::new(fd, PollFlags::IN));
         }
@@ -327,8 +342,13 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
             Ok(_) | Err(rustix::io::Errno::INTR) => {}
             Err(e) => return Err(e.into()),
         }
-        if fds.get(1).is_some_and(|f| !f.revents().is_empty()) {
+        if fds.get(2).is_some_and(|f| !f.revents().is_empty()) {
             break;
+        }
+        if !fds[1].revents().is_empty() {
+            let _ = rustix::io::read(&*wake, &mut [0u8; 8]);
+            let now = Instant::now();
+            st.windows.iter_mut().for_each(|w| w.repaint_at = Some(now));
         }
         if fds[0].revents().is_empty() {
             drop(guard);
@@ -921,6 +941,9 @@ impl Dispatch<WlPointer, ()> for State {
                     0x110 => egui::PointerButton::Primary,
                     0x111 => egui::PointerButton::Secondary,
                     0x112 => egui::PointerButton::Middle,
+                    // Atrás y adelante; según el ratón, llegan con un código u otro.
+                    0x113 | 0x116 => egui::PointerButton::Extra1,
+                    0x114 | 0x115 => egui::PointerButton::Extra2,
                     _ => return,
                 };
                 let event = Event::PointerButton {

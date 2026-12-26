@@ -1,0 +1,20 @@
+[package]
+name = "files-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+image.workspace = true
+libc.workspace = true
+rustix.workspace = true
+serde.workspace = true
+toml.workspace = true
+ui-kit.workspace = true
+# Decodifica los JPEG ya reducidos: una foto de 12 Mpx cuesta la cuarta parte.
+jpeg-decoder = { version = "0.3", default-features = false }
+md5 = "0.8"
+# Los datos de texto que exige la caché de miniaturas común.
+png = "0.18"

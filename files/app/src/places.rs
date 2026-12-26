@@ -1,0 +1,149 @@
+//! Los sitios de la barra lateral: carpetas del usuario, favoritos y discos.
+
+use crate::look::{self, Icon};
+use std::{
+    ffi::OsString,
+    fs,
+    os::unix::ffi::OsStringExt,
+    path::{Path, PathBuf},
+};
+
+pub struct Location {
+    pub name: String,
+    pub icon: Icon,
+    pub path: PathBuf,
+    /// Empieza un grupo nuevo: lleva un hueco delante.
+    pub first: bool,
+}
+
+pub fn home() -> PathBuf {
+    std::env::home_dir().unwrap_or_else(|| "/".into())
+}
+
+/// Carpeta de una variable XDG, o la habitual si no está puesta.
+pub fn xdg(variable: &str, usual: &str) -> PathBuf {
+    std::env::var_os(variable).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(usual))
+}
+
+pub fn load() -> Vec<Location> {
+    let home = home();
+    let config = xdg("XDG_CONFIG_HOME", ".config");
+    let read = |path: PathBuf| fs::read_to_string(path).unwrap_or_default();
+    let own = user_dirs(&read(config.join("user-dirs.dirs")), &home);
+    let marks = bookmarks(&read(config.join("gtk-3.0/bookmarks")));
+    let disks = mounts(&read("/proc/self/mountinfo".into()));
+    let trash = xdg("XDG_DATA_HOME", ".local/share").join("Trash/files");
+
+    let mut out = vec![Location { name: "Inicio".into(), icon: look::HOME, path: home, first: false }];
+    let known = |out: &[Location], path: &Path| out.iter().any(|l| l.path == path);
+    for (icon, path) in own {
+        if path.is_dir() && !known(&out, &path) {
+            out.push(Location { name: name(&path), icon, path, first: false });
+        }
+    }
+    // De favoritos y discos no se mira si existen: una red caída tardaría en contestar.
+    let marks = marks.into_iter().map(|(path, label)| (look::STAR, label.unwrap_or_else(|| name(&path)), path));
+    let disks = disks.into_iter().map(|path| (look::DISK, name(&path), path));
+    let trash = trash.is_dir().then(|| (look::TRASH, "Papelera".to_string(), trash));
+    for group in [marks.collect::<Vec<_>>(), disks.collect(), trash.into_iter().collect()] {
+        let mut first = true;
+        for (icon, name, path) in group {
+            if !known(&out, &path) {
+                out.push(Location { name, icon, path, first });
+                first = false;
+            }
+        }
+    }
+    out
+}
+
+fn name(path: &Path) -> String {
+    path.file_name().map_or("/".into(), |n| n.to_string_lossy().into_owned())
+}
+
+fn user_dirs(text: &str, home: &Path) -> Vec<(Icon, PathBuf)> {
+    let wanted = [
+        ("XDG_DOCUMENTS_DIR", look::TEXT),
+        ("XDG_DOWNLOAD_DIR", look::DOWN),
+        ("XDG_PICTURES_DIR", look::PHOTO),
+        ("XDG_MUSIC_DIR", look::MUSIC),
+        ("XDG_VIDEOS_DIR", look::VIDEO),
+        ("XDG_DESKTOP_DIR", look::DESKTOP),
+    ];
+    let find = |key: &str| {
+        let value = text.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='))?.trim().trim_matches('"');
+        match value.strip_prefix("$HOME") {
+            Some(rest) => Some(home.join(rest.trim_start_matches('/'))),
+            None => Some(PathBuf::from(value)).filter(|p| p.is_absolute()),
+        }
+    };
+    wanted.into_iter().filter_map(|(key, icon)| Some((icon, find(key)?))).collect()
+}
+
+/// Los marcadores de GTK, que también usan otros gestores.
+fn bookmarks(text: &str) -> Vec<(PathBuf, Option<String>)> {
+    text.lines()
+        .filter_map(|line| {
+            let (uri, label) = line.split_once(' ').map_or((line, None), |(u, l)| (u, Some(l.trim().to_string())));
+            Some((from_uri(uri)?, label.filter(|l| !l.is_empty())))
+        })
+        .collect()
+}
+
+pub fn from_uri(uri: &str) -> Option<PathBuf> {
+    let text = uri.strip_prefix("file://")?.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] == b'%' {
+            let digits = std::str::from_utf8(text.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(digits, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(text[i]);
+            i += 1;
+        }
+    }
+    Some(PathBuf::from(OsString::from_vec(out))).filter(|p| p.is_absolute())
+}
+
+/// Discos conectados: lo montado donde los escritorios ponen los USB y demás.
+fn mounts(text: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = text
+        .lines()
+        .filter_map(|l| l.split(' ').nth(4))
+        .filter(|p| ["/media/", "/run/media/", "/mnt/"].iter().any(|start| p.starts_with(start)))
+        .map(|p| PathBuf::from(p.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entiende_los_archivos_del_sistema() {
+        let dirs = user_dirs(
+            "# nota\nXDG_MUSIC_DIR=\"$HOME/Música\"\nXDG_DOCUMENTS_DIR=\"/datos/Docs\"\nXDG_VIDEOS_DIR=\"$HOME/\"\n",
+            Path::new("/home/ana"),
+        );
+        let dirs: Vec<_> = dirs.into_iter().map(|(_, p)| p).collect();
+        assert_eq!(dirs, ["/datos/Docs", "/home/ana/Música", "/home/ana/"].map(PathBuf::from));
+
+        let marks = bookmarks("file:///home/ana/M%C3%BAsica\nfile:///x%20y Mis cosas\nsftp://otro/\nfile:///mal%2\n");
+        assert_eq!(marks, [("/home/ana/Música".into(), None), ("/x y".into(), Some("Mis cosas".into()))]);
+
+        let info = "36 35 8:1 / / rw - ext4 /dev/a rw\n90 36 8:17 / /run/media/ana/MI\\040USB rw - vfat /dev/b rw\n\
+                    91 36 0:5 / /run/media/ana/MI\\040USB rw - vfat /dev/b rw\n92 36 0:6 / /mediateca rw - ext4 /dev/c rw\n";
+        assert_eq!(mounts(info), [PathBuf::from("/run/media/ana/MI USB")]);
+    }
+
+    #[test]
+    fn la_uri_va_y_vuelve() {
+        let path = Path::new("/a/100% ñ #1/b;c?.txt");
+        assert_eq!(from_uri(&crate::thumbs::uri(path)).unwrap(), path);
+    }
+}
