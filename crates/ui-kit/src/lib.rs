@@ -5,6 +5,7 @@
 // Solo donde hay que hablar con C o compartir memoria con el compositor.
 #![deny(unsafe_code)]
 
+mod clipboard;
 pub mod icons;
 #[allow(unsafe_code)]
 mod keyboard;
@@ -16,6 +17,7 @@ mod shortcut;
 #[allow(unsafe_code)]
 mod window;
 
+pub use clipboard::{Clipboard, Format};
 pub use egui;
 pub use memory::save_memory;
 pub use raster::{Canvas, Painter};

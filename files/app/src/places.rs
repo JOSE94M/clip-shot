@@ -31,8 +31,8 @@ pub fn load() -> Vec<Location> {
     let read = |path: PathBuf| fs::read_to_string(path).unwrap_or_default();
     let own = user_dirs(&read(config.join("user-dirs.dirs")), &home);
     let marks = bookmarks(&read(config.join("gtk-3.0/bookmarks")));
-    let disks = mounts(&read("/proc/self/mountinfo".into()));
-    let trash = xdg("XDG_DATA_HOME", ".local/share").join("Trash/files");
+    let disks = disks();
+    let trash = trash().join("files");
 
     let mut out = vec![Location { name: "Inicio".into(), icon: look::HOME, path: home, first: false }];
     let known = |out: &[Location], path: &Path| out.iter().any(|l| l.path == path);
@@ -105,6 +105,16 @@ pub fn from_uri(uri: &str) -> Option<PathBuf> {
         }
     }
     Some(PathBuf::from(OsString::from_vec(out))).filter(|p| p.is_absolute())
+}
+
+pub fn disks() -> Vec<PathBuf> {
+    mounts(&fs::read_to_string("/proc/self/mountinfo").unwrap_or_default())
+}
+
+/// La papelera personal, exista o no.
+pub fn trash() -> PathBuf {
+    let data = xdg("XDG_DATA_HOME", ".local/share");
+    data.canonicalize().unwrap_or(data).join("Trash")
 }
 
 /// Discos conectados: lo montado donde los escritorios ponen los USB y demás.

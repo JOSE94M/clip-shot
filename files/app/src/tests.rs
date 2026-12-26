@@ -5,6 +5,9 @@ use std::{
 };
 use ui_kit::egui::{MouseWheelSource, MouseWheelUnit, RawInput, TouchPhase};
 
+#[path = "tests_ops.rs"]
+mod operations;
+
 /// Una ventana sin compositor, movida a base de eventos.
 struct Screen {
     ctx: egui::Context,
@@ -15,6 +18,8 @@ struct Screen {
     painter: Option<ui_kit::Painter>,
     pixels: Vec<Color32>,
     size: egui::Vec2,
+    /// Hace de portapapeles del escritorio.
+    kept: Vec<ui_kit::Format>,
 }
 
 const WINDOW: egui::Vec2 = vec2(1280.0, 880.0);
@@ -32,10 +37,10 @@ impl Screen {
     }
 
     fn at(root: PathBuf, start: PathBuf) -> Self {
-        let app = Files::new(start, Config::default(), root.join(".cache"));
+        let app = Files::new(start, Config::default(), root.join(".cache"), root.join(".papelera"));
         let ctx = egui::Context::default();
         ui_kit::dark_theme(&ctx);
-        let mut s = Self { ctx, app, time: 0.0, root, painter: None, pixels: vec![], size: WINDOW };
+        let mut s = Self { ctx, app, time: 0.0, root, painter: None, pixels: vec![], size: WINDOW, kept: vec![] };
         s.settle();
         s
     }
@@ -45,6 +50,7 @@ impl Screen {
         let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, self.size));
         let input = RawInput { screen_rect, time: Some(self.time), events, focused: true, ..Default::default() };
         let mut out = self.ctx.run_ui(input, |ui| self.app.ui(0, ui));
+        self.app.clipboard.serve(&mut self.kept);
         let Some(painter) = &mut self.painter else { return out.textures_delta.clear() };
         let prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         let (width, height) = (self.size.x as usize, self.size.y as usize);
@@ -83,6 +89,13 @@ impl Screen {
         self.settle_within(0.2);
         self.press(pos, PointerButton::Primary);
         self.settle();
+    }
+
+    fn save(&mut self, path: &str) {
+        self.settle();
+        let bytes: Vec<u8> = self.pixels.iter().flat_map(|p| p.to_array()).collect();
+        let (w, h) = (self.size.x as u32, self.size.y as u32);
+        image::save_buffer(path, &bytes, w, h, image::ColorType::Rgba8).unwrap();
     }
 
     fn settle_within(&mut self, seconds: f64) {
@@ -307,9 +320,9 @@ fn vista_previa_y_menus() {
 
     s.press(FIRST, PointerButton::Secondary);
     s.settle();
-    assert_eq!(s.app.menu.as_ref().unwrap().0.kind, Kind::Folder);
+    assert_eq!(s.app.menu.as_ref().unwrap().0.as_ref().unwrap().kind, Kind::Folder);
     // Tercera opción: otra pestaña.
-    s.click(FIRST + vec2(40.0, 6.0 + 38.0 * 2.5));
+    s.click(FIRST + vec2(40.0, 6.0 + MENU_ROW * 2.5));
     assert_eq!((s.app.tabs.len(), s.places().0), (2, "a".into()));
     assert!(s.app.menu.is_none());
     s.app.apply(Action::Settings, 0.0);
@@ -339,7 +352,7 @@ fn abrir_un_archivo_lo_deja_elegido_en_su_carpeta() {
     let mut s = Screen::new("archivo");
     let root = s.root.join("a");
     fs::write(root.join("uno.txt"), "x").unwrap();
-    s.app = Files::new(root.join("uno.txt"), Config::default(), root.join(".cache"));
+    s.app = Files::new(root.join("uno.txt"), Config::default(), root.join(".cache"), root.join(".papelera"));
     s.settle();
     s.expect("a", "-");
     assert_eq!(s.picked(), "uno.txt");
@@ -387,7 +400,8 @@ fn medir() {
     let (dir, side) = dirs.split_once(':').map_or((dirs.as_str(), None), |(a, b)| (a, Some(b)));
     ui_kit::Theme::preset(4).activate().unwrap();
     let start = Instant::now();
-    let mut app = Files::new(dir.into(), Config::default(), places::xdg("XDG_CACHE_HOME", ".cache").join("thumbnails"));
+    let cache = places::xdg("XDG_CACHE_HOME", ".cache").join("thumbnails");
+    let mut app = Files::new(dir.into(), Config::default(), cache, "/no-hay-papelera".into());
     if let Some(side) = side {
         app.apply(Action::Enter(side.into()), 0.0);
     }
@@ -455,17 +469,13 @@ fn capturas() {
     let (Ok(dir), Ok(out)) = (std::env::var("MEDIR"), std::env::var("SALIDA")) else { return };
     ui_kit::Theme::preset(4).activate().unwrap();
     let mut s = Screen::new("capturas");
-    s.app = Files::new(dir.clone().into(), Config::default(), places::xdg("XDG_CACHE_HOME", ".cache").join("thumbnails"));
+    let cache = places::xdg("XDG_CACHE_HOME", ".cache").join("thumbnails");
+    s.app = Files::new(dir.clone().into(), Config::default(), cache, s.root.join(".papelera"));
     s.ctx = egui::Context::default();
     ui_kit::dark_theme(&s.ctx);
     s.painter = Some(ui_kit::Painter::default());
     s.settle();
-    let save = |s: &mut Screen, name: &str| {
-        s.settle();
-        let bytes: Vec<u8> = s.pixels.iter().flat_map(|p| p.to_array()).collect();
-        let (w, h) = (s.size.x as u32, s.size.y as u32);
-        image::save_buffer(format!("{out}/{name}.png"), &bytes, w, h, image::ColorType::Rgba8).unwrap();
-    };
+    let save = |s: &mut Screen, name: &str| s.save(&format!("{out}/{name}.png"));
     let item = |name: &str| Item { path: Path::new(&dir).join(name), kind: Kind::of(name), side: false };
     s.app.apply(Action::NewTab(Path::new(&dir).join("Capturas")), 0.0);
     s.app.apply(Action::Tab(0), 0.0);

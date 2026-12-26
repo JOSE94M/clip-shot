@@ -3,12 +3,14 @@
 #![forbid(unsafe_code)]
 
 mod folder;
+mod jobs;
 mod look;
 mod open;
 mod pane;
 mod place;
 mod places;
 mod preview;
+mod search;
 mod settings;
 mod thumbs;
 mod view;
@@ -58,8 +60,20 @@ pub fn background<T: Send + 'static>(waker: &Waker, work: impl FnOnce() -> T + S
     rx
 }
 
+/// Para deshacer se guarda abierto cada elemento movido, y lo normal es no
+/// poder tener más de 1024 abiertos.
+fn allow_many_files() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let now = getrlimit(Resource::Nofile);
+    let enough = now.maximum.unwrap_or(u64::MAX).min(65536);
+    if now.current.is_some_and(|n| n < enough) {
+        let _ = setrlimit(Resource::Nofile, Rlimit { current: Some(enough), maximum: now.maximum });
+    }
+}
+
 fn main() -> Result<()> {
     ui_kit::save_memory();
+    allow_many_files();
     // El de la maqueta elegida («Noche»).
     ui_kit::load_theme_or(settings::APP, ui_kit::Theme::preset(4));
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -88,7 +102,11 @@ fn main() -> Result<()> {
     let cache = places::xdg("XDG_CACHE_HOME", ".cache").join("thumbnails");
     let (width, height) = window::SIZE;
     let placement = Placement::Toplevel { title: "Archivos".into(), app_id: settings::APP.into(), width, height };
-    ui_kit::run(&mut window::Files::new(start, config, cache), placement, None)
+    let mut files = window::Files::new(start, config, cache, places::trash());
+    let result = ui_kit::run(&mut files, placement, None);
+    // Si el escritorio cierra de golpe, que no queden copias a medias.
+    files.stop();
+    result
 }
 
 /// Carpeta temporal vacía para una prueba.

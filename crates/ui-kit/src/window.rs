@@ -1,6 +1,7 @@
 //! Ventanas Wayland y bucle de eventos.
 
 use crate::{
+    clipboard::{Clipboard, Desk},
     keyboard::Keyboard,
     shortcut::{Shortcut, ShortcutEditor},
     raster::{Canvas, Painter},
@@ -107,6 +108,14 @@ pub trait App {
         None
     }
     fn finished(&self) -> bool;
+    /// Se ha pedido cerrar una `Toplevel`. Con `false` sigue abierta.
+    fn close(&mut self) -> bool {
+        true
+    }
+    /// Lo devuelven las aplicaciones que copian y pegan.
+    fn clipboard(&mut self) -> Option<&mut Clipboard> {
+        None
+    }
     /// Hasta dónde se puede encoger una `Toplevel`. De fábrica, nada.
     fn min_size(&self) -> Option<(u32, u32)> {
         None
@@ -164,6 +173,9 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
         repeat: None,
         repeat_info: (25, 600),
         closed: false,
+        close_asked: false,
+        desk: None,
+        serial: 0,
         start: Instant::now(),
     };
     // Formatos de shm, nombres de monitores y capacidades del asiento.
@@ -184,6 +196,11 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
     };
     // Con `Context::request_repaint`, otros hilos despiertan la ventana.
     let wake = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?);
+    if app.clipboard().is_some()
+        && let Some(seat) = &st.seat
+    {
+        st.desk = Desk::new(&globals, seat, &qh, wake.clone());
+    }
     for target in targets {
         let win = st.windows.len();
         let surface = compositor.create_surface(&qh, win);
@@ -278,6 +295,20 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
     while !st.closed && !app.finished() {
         let now = Instant::now();
         st.fire_repeat(now);
+        if std::mem::take(&mut st.close_asked) {
+            if app.close() {
+                break;
+            }
+            st.windows.iter_mut().for_each(|w| w.dirty = true);
+        }
+        if let (Some(desk), Some(clipboard)) = (&mut st.desk, app.clipboard()) {
+            let (text, fresh) = desk.serve(clipboard, st.serial, &qh);
+            let win = st.keyboard_win;
+            st.app_events.extend(text.map(|event| (win, event)));
+            if fresh {
+                st.windows.iter_mut().for_each(|w| w.repaint_at = Some(now));
+            }
+        }
         for win in 0..st.windows.len() {
             st.windows[win].events.extend(
                 st.app_events.extract_if(.., |(w, _)| *w == win).map(|(_, e)| e),
@@ -497,7 +528,7 @@ struct Repeat {
     at: Instant,
 }
 
-struct State {
+pub(crate) struct State {
     /// Eventos pendientes de repartir: (ventana, evento).
     app_events: Vec<(usize, Event)>,
     shm: WlShm,
@@ -523,6 +554,10 @@ struct State {
     /// (teclas por segundo, retardo inicial en ms)
     repeat_info: (i32, i32),
     closed: bool,
+    close_asked: bool,
+    pub desk: Option<Desk>,
+    /// La última pulsación: copiar exige decir cuál lo pidió.
+    serial: u32,
     start: Instant,
 }
 
@@ -565,6 +600,18 @@ impl State {
         let (modifiers, win) = (kb.modifiers, self.keyboard_win);
         if let Some(key) = pressed.key {
             self.push(win, Event::Key { key, physical_key: None, pressed: true, repeat, modifiers });
+            // En un campo de texto; fuera de él, la aplicación atiende la tecla.
+            if modifiers.command_only()
+                && let Some(desk) = &self.desk
+                && self.windows[win].ctx.text_edit_focused()
+            {
+                match key {
+                    egui::Key::C => self.push(win, Event::Copy),
+                    egui::Key::X => self.push(win, Event::Cut),
+                    egui::Key::V => desk.paste_text(),
+                    _ => {}
+                }
+            }
         }
         if let Some(text) = pressed.text {
             self.push(win, Event::Text(text));
@@ -603,6 +650,13 @@ impl State {
             v.native_pixels_per_point = Some(w.scale);
         }
         let out = w.ctx.run_ui(input, |ui| app.ui(win, ui));
+        if let Some(desk) = &mut self.desk {
+            for command in &out.platform_output.commands {
+                if let egui::OutputCommand::CopyText(text) = command {
+                    desk.copy_text(text, self.serial, qh);
+                }
+            }
+        }
         let delay = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX);
         w.repaint_at = Instant::now().checked_add(delay).filter(|_| delay < Duration::from_secs(3600));
         let same = !w.dirty && !w.opaque && out.textures_delta.is_empty() && out.shapes == w.shapes;
@@ -846,7 +900,7 @@ impl Dispatch<XdgToplevel, usize> for State {
             xdg_toplevel::Event::Configure { width, height, .. } if width > 0 && height > 0 => {
                 st.windows[*win].size = (width as u32, height as u32);
             }
-            xdg_toplevel::Event::Close => st.closed = true,
+            xdg_toplevel::Event::Close => st.close_asked = true,
             _ => {}
         }
     }
@@ -888,7 +942,8 @@ impl Dispatch<WlKeyboard, ()> for State {
                 }
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => st.repeat_info = (rate, delay),
-            wl_keyboard::Event::Key { key: code, state: WEnum::Value(state), .. } => {
+            wl_keyboard::Event::Key { serial, key: code, state: WEnum::Value(state), .. } => {
+                st.serial = serial;
                 // No pasar la combinación a compose, la repetición o los
                 // controles de egui (en particular, Esc no cierra la ventana).
                 if let Some(win) = st.detecting {
@@ -936,7 +991,8 @@ impl Dispatch<WlPointer, ()> for State {
                 st.pointer_pos = pos2(surface_x as f32, surface_y as f32);
                 st.push(st.pointer_win, Event::PointerMoved(st.pointer_pos));
             }
-            wl_pointer::Event::Button { button, state: WEnum::Value(state), .. } => {
+            wl_pointer::Event::Button { serial, button, state: WEnum::Value(state), .. } => {
+                st.serial = serial;
                 let button = match button {
                     0x110 => egui::PointerButton::Primary,
                     0x111 => egui::PointerButton::Secondary,

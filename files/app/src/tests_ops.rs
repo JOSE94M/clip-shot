@@ -1,0 +1,499 @@
+//! Lo que modifica archivos: siempre en la carpeta temporal de cada prueba y
+//! con una papelera propia dentro de ella.
+
+use super::*;
+use files_ops::Decision;
+use std::os::unix::fs::PermissionsExt;
+
+const NONE: Modifiers = Modifiers::NONE;
+const CTRL: Modifiers = Modifiers::CTRL;
+const SHIFT: Modifiers = Modifiers::SHIFT;
+const ALL: &str = "1.txt=1 2.txt=2 3.txt=3 4.txt=4";
+
+impl Screen {
+    /// Una carpeta «a» y los archivos 1.txt a 4.txt, con su número dentro.
+    fn with_files(name: &str) -> Self {
+        let mut s = Self::new(name);
+        fs::rename(s.root.join("nota.txt"), s.root.join("1.txt")).unwrap();
+        for i in 1..=4 {
+            fs::write(s.root.join(format!("{i}.txt")), i.to_string()).unwrap();
+        }
+        s.key(CTRL, Key::R);
+        s
+    }
+
+    fn click_with(&mut self, modifiers: Modifiers, pos: Pos2) {
+        self.frame(vec![Event::ModifiersChanged(modifiers)]);
+        self.click(pos);
+        self.frame(vec![Event::ModifiersChanged(NONE)]);
+    }
+
+    fn write(&mut self, text: &str) {
+        self.frame(vec![]);
+        self.frame(vec![Event::Text(text.into())]);
+        self.settle();
+    }
+
+    fn chosen(&mut self) -> Vec<String> {
+        self.app.tab().active().selection().map(|e| e.name.clone()).collect()
+    }
+
+    /// Los archivos de la carpeta de prueba, menos lo que empieza por punto.
+    fn tree(&self) -> String {
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
+            for e in fs::read_dir(dir).unwrap().flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')) {
+                if e.file_type().unwrap().is_dir() {
+                    walk(&e.path(), root, out);
+                } else {
+                    let path = e.path();
+                    out.push(format!("{}={}", path.strip_prefix(root).unwrap().display(), fs::read_to_string(&path).unwrap()));
+                }
+            }
+        }
+        let mut out = vec![];
+        walk(&self.root, &self.root, &mut out);
+        out.sort();
+        out.join(" ")
+    }
+
+    /// Elementos y fichas de la papelera de la prueba.
+    fn trashed(&self) -> (usize, usize) {
+        let count = |d: &str| fs::read_dir(self.root.join(".papelera").join(d)).map_or(0, |d| d.count());
+        (count("files"), count("info"))
+    }
+
+    fn pick(&mut self, name: &str) {
+        let path = self.root.join(name);
+        self.app.tab().active().pick(path);
+        self.settle();
+    }
+
+    fn visit(&mut self, name: &str) {
+        self.app.apply(Action::Go(self.root.join(name)), 0.0);
+        self.settle();
+    }
+
+    /// Pulsa un botón del diálogo que mide `size`, saltando los de su derecha.
+    fn press_button(&mut self, size: egui::Vec2, skipped: f32) {
+        let corner = (WINDOW + size) / 2.0;
+        self.click(pos2(corner.x - 20.0 - skipped - 20.0, corner.y - 39.0));
+    }
+
+    fn notice(&self) -> &str {
+        self.app.notice.as_deref().unwrap_or("")
+    }
+}
+
+#[test]
+fn seleccion_con_raton_y_teclado() {
+    let mut s = Screen::with_files("seleccion");
+    let row = |n: f32| FIRST + vec2(0.0, view::ROW * n);
+    s.click(row(1.0));
+    s.click_with(CTRL, row(3.0));
+    assert_eq!(s.chosen(), ["1.txt", "3.txt"]);
+    // Ctrl sobre una carpeta la elige, no la abre.
+    s.click_with(CTRL, row(0.0));
+    s.expect("", "-");
+    s.click_with(CTRL, row(1.0));
+    assert_eq!(s.chosen(), ["a", "3.txt"]);
+    s.click(row(2.0));
+    s.click_with(SHIFT, row(4.0));
+    assert_eq!(s.chosen(), ["2.txt", "3.txt", "4.txt"]);
+    s.click_with(SHIFT, row(1.0));
+    assert_eq!(s.chosen(), ["1.txt", "2.txt"]);
+    s.key(SHIFT, Key::ArrowUp);
+    assert_eq!(s.chosen(), ["a", "1.txt", "2.txt"]);
+    s.key(NONE, Key::ArrowDown);
+    assert_eq!(s.chosen(), ["1.txt"]);
+    // Lo que deja de verse deja de contar.
+    fs::write(s.root.join(".oculto"), "x").unwrap();
+    s.key(CTRL, Key::R);
+    s.key(CTRL, Key::H);
+    s.key(CTRL, Key::A);
+    assert!(s.chosen().contains(&".oculto".into()));
+    s.key(CTRL, Key::H);
+    assert_eq!(s.chosen().len(), 5);
+    // El menú sobre algo elegido vale para todos; en lo vacío se suelta todo.
+    s.press(row(2.0), PointerButton::Secondary);
+    s.settle();
+    assert_eq!(s.chosen().len(), 5);
+    s.key(NONE, Key::Escape);
+    s.click(row(8.0));
+    assert!(s.chosen().is_empty());
+}
+
+#[test]
+fn copiar_cortar_y_pegar() {
+    let mut s = Screen::with_files("pegar");
+    s.pick("1.txt");
+    s.key(SHIFT, Key::ArrowDown);
+    s.key(CTRL, Key::C);
+    // En la misma carpeta, otro igual sin preguntar.
+    s.key(CTRL, Key::V);
+    assert_eq!(s.tree(), "1 (2).txt=1 1.txt=1 2 (2).txt=2 2.txt=2 3.txt=3 4.txt=4");
+    assert_eq!(s.chosen(), ["1 (2).txt", "2 (2).txt"]);
+    s.key(CTRL, Key::Z);
+    assert_eq!(s.tree(), ALL);
+
+    // Cortar y pegar en la de al lado, que tiene el teclado.
+    s.pick("3.txt");
+    s.key(CTRL, Key::X);
+    assert!(s.notice().contains("para mover"));
+    s.click(FIRST);
+    s.click(FIRST_SIDE + vec2(0.0, 300.0));
+    assert!(s.app.tab().on_side);
+    s.key(CTRL, Key::V);
+    assert_eq!(s.tree(), "1.txt=1 2.txt=2 4.txt=4 a/3.txt=3");
+    assert_eq!(s.chosen(), ["3.txt"]);
+    assert!(s.kept.is_empty());
+    s.key(CTRL, Key::V);
+    assert_eq!(s.notice(), "No hay archivos copiados.");
+    s.key(CTRL, Key::Z);
+    assert_eq!(s.tree(), ALL);
+    s.key(CTRL, Key::Z);
+    assert_eq!(s.notice(), "No hay nada que deshacer.");
+}
+
+#[test]
+fn una_carpeta_no_se_pega_dentro_de_si_misma() {
+    let mut s = Screen::with_files("dentro");
+    s.click(FIRST);
+    s.key(CTRL, Key::C);
+    s.app.look_at(true);
+    s.key(CTRL, Key::V);
+    assert_eq!(s.app.jobs.list[0].failure.as_ref().unwrap().left, 0);
+    s.key(NONE, Key::Escape);
+    assert!(s.app.jobs.list.is_empty() && !s.app.is_asking());
+    assert_eq!(s.tree(), ALL);
+}
+
+#[test]
+fn crear_y_cambiar_nombres() {
+    let mut s = Screen::with_files("nombres");
+    s.key(CTRL | SHIFT, Key::N);
+    s.write("Viaje");
+    s.key(NONE, Key::Enter);
+    assert!(s.root.join("Viaje").is_dir());
+    assert_eq!(s.picked(), "Viaje");
+    // Lo elegido al abrir es el nombre sin la extensión.
+    s.pick("1.txt");
+    s.key(NONE, Key::F2);
+    s.write("uno");
+    s.key(NONE, Key::Enter);
+    assert_eq!((s.tree().as_str(), s.picked().as_str()), ("2.txt=2 3.txt=3 4.txt=4 uno.txt=1", "uno.txt"));
+    // Nunca pisa otro: lo dice y sigue preguntando.
+    for (name, why) in [("2", "Ya hay"), ("a/b", "«/»")] {
+        s.key(NONE, Key::F2);
+        s.write(name);
+        s.key(NONE, Key::Enter);
+        assert!(matches!(&s.app.dialog, Some(Dialog::Name { error, .. }) if error.contains(why)), "{name}");
+        s.key(NONE, Key::Escape);
+        assert!(s.app.dialog.is_none());
+    }
+    // Mientras se escribe, Supr es del texto.
+    s.key(NONE, Key::F2);
+    s.key(NONE, Key::Delete);
+    s.key(NONE, Key::Escape);
+    assert_eq!(s.trashed(), (0, 0));
+    s.key(CTRL, Key::Z);
+    s.key(CTRL, Key::Z);
+    assert_eq!(s.tree(), ALL);
+    assert!(!s.root.join("Viaje").exists());
+}
+
+#[test]
+fn papelera_restaurar_y_borrar_para_siempre() {
+    let mut s = Screen::with_files("papelera");
+    s.pick("2.txt");
+    s.key(SHIFT, Key::ArrowDown);
+    s.key(NONE, Key::Delete);
+    assert_eq!((s.tree().as_str(), s.trashed()), ("1.txt=1 4.txt=4", (2, 2)));
+    // El teclado sigue por el siguiente.
+    assert_eq!(s.picked(), "4.txt");
+    s.key(CTRL, Key::Z);
+    assert_eq!((s.tree().as_str(), s.trashed()), (ALL, (0, 0)));
+
+    // La carpeta abierta al lado se cierra al tirarla.
+    s.click(FIRST);
+    s.key(NONE, Key::Delete);
+    s.expect("", "-");
+    s.pick("1.txt");
+    s.key(NONE, Key::Delete);
+    assert_eq!(s.trashed(), (2, 2));
+    s.visit(".papelera/files");
+    // Dentro no se crea ni se pega nada.
+    s.key(CTRL | SHIFT, Key::N);
+    assert!(s.app.dialog.is_none() && s.notice().contains("papelera"));
+    s.pick(".papelera/files/1.txt");
+    s.app.apply(Action::Restore, 0.0);
+    s.settle();
+    assert_eq!((s.tree().as_str(), s.trashed()), (ALL, (1, 1)));
+    // Ahí, Supr es para siempre: pregunta y se lleva también la ficha.
+    s.pick(".papelera/files/a");
+    s.key(NONE, Key::Delete);
+    assert!(matches!(&s.app.dialog, Some(Dialog::Delete { paths, .. }) if paths.len() == 1));
+    s.key(NONE, Key::Enter);
+    assert_eq!((s.trashed(), s.notice()), ((0, 0), "1 elemento borrado"));
+
+    // Fuera, solo con Mayús y nunca sin confirmar.
+    s.visit("");
+    s.pick("4.txt");
+    s.key(SHIFT, Key::Delete);
+    s.key(NONE, Key::Escape);
+    assert_eq!(s.tree(), ALL);
+    s.key(SHIFT, Key::Delete);
+    s.key(NONE, Key::Enter);
+    assert_eq!((s.tree().as_str(), s.trashed()), ("1.txt=1 2.txt=2 3.txt=3", (0, 0)));
+}
+
+#[test]
+fn lo_borrado_de_la_papelera_no_se_retiene() {
+    let mut s = Screen::with_files("retener");
+    s.pick("1.txt");
+    s.key(NONE, Key::Delete);
+    assert!(s.app.jobs.can_undo());
+    // Otro programa la vacía.
+    fs::remove_file(s.root.join(".papelera/files/1.txt")).unwrap();
+    let limit = Instant::now() + Duration::from_secs(5);
+    while s.app.jobs.can_undo() && Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(10));
+        s.frame(vec![]);
+    }
+    assert!(!s.app.jobs.can_undo());
+}
+
+/// Copia 1, 2 y 3 en «a», donde ya hay otros con esos nombres.
+fn conflicts(name: &str) -> Screen {
+    let mut s = Screen::with_files(name);
+    for i in 1..=3 {
+        fs::write(s.root.join(format!("a/{i}.txt")), "viejo").unwrap();
+    }
+    let paths = (1..=3).map(|i| s.root.join(format!("{i}.txt"))).collect();
+    s.app.paste(s.root.join("a"), paths, false);
+    s.settle();
+    s
+}
+
+#[test]
+fn los_conflictos_se_preguntan_uno_a_uno() {
+    let mut s = conflicts("conflictos");
+    for choice in [Decision::Skip, Decision::KeepBoth, Decision::Replace] {
+        assert!(s.app.is_asking() && s.app.jobs.list[0].conflict.is_some());
+        s.app.jobs.list[0].resolve(choice, false);
+        s.settle();
+    }
+    assert!(!s.app.is_asking() && s.app.jobs.list.is_empty());
+    assert_eq!(s.tree(), format!("{ALL} a/1.txt=viejo a/2 (2).txt=2 a/2.txt=viejo a/3.txt=3"));
+    assert_eq!(s.notice(), "2 elementos copiados, 1 sin tocar · Ctrl+Z lo deshace");
+    s.key(CTRL, Key::Z);
+    assert_eq!(s.tree(), format!("{ALL} a/1.txt=viejo a/2.txt=viejo a/3.txt=viejo"));
+}
+
+#[test]
+fn los_botones_del_conflicto_hacen_lo_que_dicen() {
+    let old = "a/1.txt=viejo a/2.txt=viejo a/3.txt=viejo";
+    let new = "a/1.txt=1 a/2.txt=2 a/3.txt=3";
+    let both = "a/1 (2).txt=1 a/1.txt=viejo a/2 (2).txt=2 a/2.txt=viejo a/3 (2).txt=3 a/3.txt=viejo";
+    // De derecha a izquierda, con «lo mismo con los demás» marcado.
+    for (skipped, expected) in [(0.0, both), (168.0, new), (272.0, old), (364.0, old)] {
+        let mut s = conflicts(&format!("botones{skipped}"));
+        s.app.same_for_all = true;
+        s.press_button(vec2(600.0, 296.0), skipped);
+        assert!(!s.app.is_asking(), "{skipped}");
+        assert_eq!((skipped, s.tree()), (skipped, format!("{ALL} {expected}")));
+    }
+}
+
+#[test]
+fn tras_un_fallo_se_puede_seguir_con_el_resto() {
+    let mut s = Screen::with_files("fallo");
+    let closed = s.root.join("2.txt");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    let paths = (1..=4).map(|i| s.root.join(format!("{i}.txt"))).collect();
+    s.app.paste(s.root.join("a"), paths, false);
+    s.settle();
+    let failure = s.app.jobs.list[0].failure.as_ref().unwrap();
+    assert_eq!((failure.why.as_str(), failure.left), ("no tienes permiso", 2));
+    assert!(failure.path.ends_with("2.txt"));
+    s.app.jobs.go_on(0).unwrap();
+    s.settle();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(s.tree(), format!("{ALL} a/1.txt=1 a/3.txt=3 a/4.txt=4"));
+    // Las dos partes se deshacen juntas.
+    s.key(CTRL, Key::Z);
+    assert_eq!(s.tree(), ALL);
+}
+
+#[test]
+fn cerrar_con_algo_en_marcha_pregunta() {
+    let size = vec2(520.0, 216.0);
+    let mut s = conflicts("cerrar");
+    assert!(!s.app.close());
+    s.settle();
+    assert!(matches!(s.app.dialog, Some(Dialog::Closing { leaving: false })));
+    s.press_button(size, 0.0);
+    assert!(s.app.dialog.is_none() && !s.app.finished() && s.app.jobs.list[0].conflict.is_some());
+    s.app.apply(Action::CloseTab(0), 0.0);
+    s.settle();
+    s.press_button(size, 92.0);
+    assert!(s.app.finished());
+    let names = fs::read_dir(s.root.join("a")).unwrap().flatten().map(|e| e.file_name());
+    assert!(names.into_iter().all(|n| !n.to_string_lossy().starts_with('.')));
+    assert!(Screen::with_files("cerrar-sin-nada").app.close());
+}
+
+#[test]
+fn buscar_encuentra_parecidos_y_lleva_a_ellos() {
+    let mut s = Screen::new("buscar");
+    for name in ["a/b/Factura luz.pdf", "a/b/c/factura agua.pdf", "a/otra.txt"] {
+        fs::write(s.root.join(name), "x").unwrap();
+    }
+    s.key(CTRL, Key::F);
+    s.write("facutra");
+    let mut found = s.app.tab().active().entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+    found.sort();
+    assert_eq!(found, ["Factura luz.pdf", "factura agua.pdf"]);
+    // Con las flechas se recorren sin dejar de escribir.
+    let first = s.picked();
+    s.key(NONE, Key::ArrowDown);
+    assert_ne!(s.picked(), first);
+    s.write(" agua");
+    assert_eq!((s.picked().as_str(), s.app.tab().active().len()), ("factura agua.pdf", 1));
+    // Supr es del texto mientras se escribe en él.
+    s.key(NONE, Key::Delete);
+    assert_eq!(s.trashed(), (0, 0));
+    // Tras pulsar un resultado, las teclas ya son de los archivos.
+    s.click(pos2(600.0, FIRST.y));
+    s.key(NONE, Key::Delete);
+    assert_eq!((s.trashed(), s.app.tab().active().len()), ((1, 1), 0));
+    s.key(CTRL, Key::Z);
+    assert_eq!(s.trashed(), (0, 0));
+    s.app.apply(Action::Reveal(s.root.join("a/b/Factura luz.pdf")), 0.0);
+    s.settle();
+    s.expect("a/b", "-");
+    assert_eq!(s.picked(), "Factura luz.pdf");
+    // Esc cierra la búsqueda, e Intro entra en la carpeta encontrada.
+    s.visit("");
+    s.key(CTRL, Key::F);
+    s.key(NONE, Key::Escape);
+    assert!(s.app.tab().search.is_none());
+    s.key(CTRL, Key::F);
+    s.write("d");
+    s.key(NONE, Key::Enter);
+    s.expect("a/b/c/d", "-");
+}
+
+/// Guarda en `SALIDA` cómo se ve lo que pregunta la ventana.
+#[test]
+#[ignore]
+fn capturas_de_operaciones() {
+    let Ok(out) = std::env::var("SALIDA") else { return };
+    ui_kit::Theme::preset(4).activate().unwrap();
+    let mut s = conflicts("capturas-operaciones");
+    s.ctx = egui::Context::default();
+    ui_kit::dark_theme(&s.ctx);
+    s.painter = Some(ui_kit::Painter::default());
+    let save = |s: &mut Screen, name: &str| s.save(&format!("{out}/{name}.png"));
+    std::thread::sleep(Duration::from_millis(350));
+    save(&mut s, "conflicto");
+    s.app.close();
+    save(&mut s, "cerrar");
+    s.key(NONE, Key::Escape);
+    s.key(NONE, Key::Escape);
+    fs::set_permissions(s.root.join("2.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+    let paths = [2, 4].map(|i| s.root.join(format!("{i}.txt"))).to_vec();
+    s.app.paste(s.root.join("a/b"), paths, false);
+    save(&mut s, "fallo");
+    s.key(NONE, Key::Escape);
+    s.pick("1.txt");
+    s.key(SHIFT, Key::PageDown);
+    s.app.apply(Action::Clip { cut: false }, 0.0);
+    save(&mut s, "varios");
+    s.key(SHIFT, Key::Delete);
+    save(&mut s, "borrar");
+    s.key(NONE, Key::Escape);
+    s.pick("1.txt");
+    s.key(NONE, Key::F2);
+    save(&mut s, "nombre");
+    s.key(NONE, Key::Escape);
+    s.app.apply(Action::Properties, 0.0);
+    save(&mut s, "propiedades");
+    s.key(NONE, Key::Escape);
+    let item = Item { path: s.root.join("1.txt"), kind: Kind::Text, side: false };
+    s.app.apply(Action::Menu(item, pos2(560.0, 300.0)), 0.0);
+    save(&mut s, "menu-archivo");
+    s.app.apply(Action::MenuHere { side: false, at: pos2(560.0, 500.0) }, 0.0);
+    save(&mut s, "menu-carpeta");
+    s.key(NONE, Key::Escape);
+    s.key(CTRL, Key::F);
+    s.write("txt");
+    save(&mut s, "buscar");
+    s.key(NONE, Key::Escape);
+    let (w, h) = s.app.min_size().unwrap();
+    s.size = vec2(w as f32, h as f32);
+    s.app.jobs.list.clear();
+    let paths = [1, 3].map(|i| s.root.join(format!("{i}.txt"))).to_vec();
+    s.app.paste(s.root.join("a"), paths, false);
+    s.settle();
+    std::thread::sleep(Duration::from_millis(350));
+    save(&mut s, "estrecha-conflicto");
+}
+
+/// Con algo abierto en él, un USB no se puede expulsar. `USB` es un disco
+/// montado bajo /run/media, por ejemplo con `bwrap --tmpfs`.
+#[test]
+#[ignore]
+fn no_deja_nada_abierto_en_un_usb() {
+    let Some(usb) = std::env::var_os("USB").map(PathBuf::from) else { return };
+    assert!(places::disks().contains(&usb));
+    let mut s = Screen::with_files("usb");
+    let open = || {
+        let links = fs::read_dir("/proc/self/fd").unwrap().flatten().filter_map(|e| fs::read_link(e.path()).ok());
+        links.filter(|p| p.starts_with(&usb)).count()
+    };
+    let from = [1, 2].map(|i| s.root.join(format!("{i}.txt"))).to_vec();
+    s.app.paste(usb.clone(), from.clone(), false);
+    s.settle();
+    assert_eq!((s.app.jobs.can_undo(), open()), (true, 0));
+    s.key(CTRL, Key::Z);
+    assert!(!usb.join("1.txt").exists());
+    s.app.paste(usb.clone(), from, true);
+    s.settle();
+    assert!(usb.join("1.txt").exists() && !s.root.join("1.txt").exists());
+    assert_eq!((s.app.jobs.can_undo(), open()), (false, 0));
+    // Su papelera está en el propio disco.
+    s.app.start(What::Trash, vec![Operation::Trash(usb.join("1.txt"))]);
+    s.settle();
+    assert!(!usb.join("1.txt").exists() && !s.root.join(".papelera/files/1.txt").exists());
+    assert_eq!((s.app.jobs.can_undo(), open()), (false, 0));
+}
+
+#[test]
+fn el_progreso_avanza_y_la_pausa_lo_detiene() {
+    let mut s = Screen::with_files("progreso");
+    fs::write(s.root.join("grande.bin"), vec![7u8; 200 << 20]).unwrap();
+    s.app.paste(s.root.join("a"), vec![s.root.join("grande.bin")], false);
+    let (mut seen, mut paused) = (vec![0.0], false);
+    while s.app.jobs.running().next().is_some() {
+        s.frame(vec![]);
+        let Some(job) = s.app.jobs.list.first_mut() else { break };
+        seen.push(job.fraction());
+        if !paused && job.fraction() > 0.0 {
+            paused = true;
+            job.toggle_pause();
+            // El bloque que tuviera entre manos sí lo termina.
+            std::thread::sleep(Duration::from_millis(150));
+            s.frame(vec![]);
+            let (before, title) = (s.app.jobs.list[0].fraction(), s.app.jobs.list[0].title());
+            std::thread::sleep(Duration::from_millis(150));
+            s.frame(vec![]);
+            assert_eq!((s.app.jobs.list[0].fraction(), title.as_str()), (before, "En pausa «grande.bin»"));
+            assert!(before < 1.0 && !s.app.jobs.is_moving());
+            s.app.jobs.list[0].toggle_pause();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    s.settle();
+    assert!(paused && seen.is_sorted(), "{seen:?}");
+    assert_eq!(fs::metadata(s.root.join("a/grande.bin")).unwrap().len(), 200 << 20);
+}

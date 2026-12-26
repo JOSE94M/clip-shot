@@ -87,10 +87,10 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn read(e: &fs::DirEntry) -> Option<Self> {
-        let (name, path) = (e.file_name().to_string_lossy().into_owned(), e.path());
+    pub fn read(path: PathBuf) -> Option<Self> {
+        let name = path.file_name()?.to_string_lossy().into_owned();
         // Un enlace roto sigue siendo una entrada de la carpeta.
-        let meta = fs::metadata(&path).or_else(|_| e.metadata()).ok()?;
+        let meta = fs::metadata(&path).or_else(|_| fs::symlink_metadata(&path)).ok()?;
         let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
         // Leer una tubería o un dispositivo puede no acabar nunca: que no pasen por fotos.
         let kind = if meta.is_dir() {
@@ -135,7 +135,7 @@ fn send(dir: &Path, watcher: &Arc<Watcher>, waker: &Waker, tx: &Sender<Message>)
         Err(e) => return tx.send(Message::Listed(Err(explain(&e)))),
     };
     let (mut batch, mut folders, mut total, mut last) = (Vec::new(), Vec::new(), 0, Instant::now());
-    for entry in list.flatten().filter_map(|e| Entry::read(&e)) {
+    for entry in list.flatten().filter_map(|e| Entry::read(e.path())) {
         if entry.kind == Kind::Folder {
             folders.push((total, entry.path.clone()));
         }
@@ -268,7 +268,7 @@ mod tests {
         let status = std::process::Command::new("mkfifo").arg(dir.join("falsa.jpg")).status().unwrap();
         assert!(status.success());
         std::os::unix::fs::symlink("/no/existe", dir.join("roto.jpg")).unwrap();
-        let mut found: Vec<_> = fs::read_dir(&dir).unwrap().flatten().filter_map(|e| Entry::read(&e)).collect();
+        let mut found: Vec<_> = fs::read_dir(&dir).unwrap().flatten().filter_map(|e| Entry::read(e.path())).collect();
         found.sort_by(|a, b| a.name.cmp(&b.name));
         assert_eq!(found.iter().map(|e| (&*e.name, e.kind)).collect::<Vec<_>>(), [
             ("falsa.jpg", Kind::Other),

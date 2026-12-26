@@ -36,7 +36,7 @@ pub use trash::Trash;
 
 /// Las rutas de destino incluyen el nombre final. Rename y CreateDir nunca
 /// sustituyen nada. Restore recibe la ruta al archivo .trashinfo.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Operation {
     CreateDir(PathBuf),
     Rename {

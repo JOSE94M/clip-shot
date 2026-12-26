@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+files-index.workspace = true
+files-ops.workspace = true
 image.workspace = true
 rustix.workspace = true
 serde.workspace = true

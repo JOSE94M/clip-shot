@@ -9,7 +9,10 @@ use crate::{
     window::{Action, Item},
 };
 use chrono::{Datelike, Local, TimeZone};
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use ui_kit::{
     Palette,
     egui::{
@@ -48,12 +51,14 @@ impl View<'_> {
         let blank = ui.interact(area, Id::unique(("vacío", self.side)), Sense::CLICK);
         if let (true, Some(at)) = (blank.clicked(), blank.interact_pointer_pos()) {
             self.actions.push(Action::Blank { side: self.side, at });
+        } else if let (true, Some(at)) = (blank.clicked_by(PointerButton::Secondary), blank.interact_pointer_pos()) {
+            self.actions.push(Action::MenuHere { side: self.side, at });
         }
         let wait = PATIENCE.saturating_sub(pane.opened.elapsed());
         let message = match &pane.error {
             Some(e) => Some(e.as_str()),
             None if pane.len() > 0 => None,
-            None if pane.listed => Some("Esta carpeta está vacía."),
+            None if pane.listed => Some(pane.empty),
             None if wait.is_zero() => Some("Leyendo…"),
             None => {
                 ui.ctx().request_repaint_after(wait);
@@ -109,14 +114,14 @@ impl View<'_> {
                 let rect = snap(ui, place(n));
                 let entry = &pane.entries[pane.media[n] as usize];
                 let more = (folded && n + 1 == shown).then(|| pane.media.len() - shown + 1);
-                self.tile(ui, rect, entry, pane.picked.as_ref() == Some(&entry.path), more);
+                self.tile(ui, rect, entry, pane.chosen.contains(&entry.path), more);
             }
             let from = ((area.top() - first) / ROW).max(0.0) as usize;
             let to = (((area.bottom() - first) / ROW).ceil().max(0.0) as usize).min(pane.rows.len());
-            let columns = Columns::new(area, self.side, !self.has_side);
+            let columns = Columns::new(area, self.side, !self.has_side, pane.found.then(|| pane.dir.clone()));
             for n in from.min(to)..to {
                 let entry = &pane.entries[pane.rows[n] as usize];
-                self.row(ui, line(n), entry, &columns, pane.picked.as_ref() == Some(&entry.path));
+                self.row(ui, line(n), entry, &columns, pane.chosen.contains(&entry.path));
             }
             // Los títulos se quedan arriba al desplazarse.
             if titles > 0.0 {
@@ -198,7 +203,10 @@ impl View<'_> {
     fn respond(&mut self, r: &Response, entry: &Entry) {
         let item = || Item { path: entry.path.clone(), kind: entry.kind, side: self.side };
         let Some(at) = r.interact_pointer_pos() else { return };
-        if r.clicked() {
+        let keys = r.ctx.input(|i| i.modifiers);
+        if r.clicked() && (keys.ctrl || keys.shift) {
+            self.actions.push(Action::Select { item: item(), range: keys.shift });
+        } else if r.clicked() {
             self.actions.push(Action::Click(item(), at));
         } else if r.clicked_by(PointerButton::Secondary) {
             self.actions.push(Action::Menu(item(), at));
@@ -266,12 +274,12 @@ impl View<'_> {
         let Order { by: now, descending, .. } = self.order;
         let mut title = |text: &str, by: By, x: f32, align: Align| {
             // La fuente no trae flechas: se dibujan, con su hueco a la derecha.
-            let sorted = (now == by).then_some(if descending { look::FALL } else { look::UP });
+            let sorted = (now == by && c.found.is_none()).then_some(if descending { look::FALL } else { look::UP });
             let width = 110.0;
             let left = if align == Align::Max { x - width } else { x };
             let area = Rect::from_min_size(pos2(left, rect.top()), vec2(width, rect.height()));
             let r = ui.interact(area, Id::unique(("columna", text, self.side)), Sense::CLICK);
-            let color = if r.hovered() { pal.text } else { pal.muted };
+            let color = if r.hovered() && c.found.is_none() { pal.text } else { pal.muted };
             let room = if sorted.is_some() && align == Align::Max { 18.0 } else { 0.0 };
             let galley = p.layout_no_wrap(text.into(), FontId::proportional(13.5), color);
             let x = if align == Align::Max { area.right() - room - galley.size().x } else { area.left() };
@@ -280,7 +288,8 @@ impl View<'_> {
             if let Some(icon) = sorted {
                 look::paint(p, Rect::from_center_size(pos2(end + 11.0, area.center().y), vec2(14.0, 14.0)), icon, pal.accent);
             }
-            if r.clicked() {
+            // Los resultados van por parecido.
+            if r.clicked() && c.found.is_none() {
                 self.actions.push(Action::Sort(by));
             }
         };
@@ -313,9 +322,17 @@ impl View<'_> {
         let room = end - left - if folder { 22.0 } else { 0.0 };
         let galley = p.layout_job(elided(&entry.name, FontId::proportional(14.5), pal.text, room));
         let width = galley.size().x;
-        p.galley(pos2(left, rect.center().y - galley.size().y / 2.0), galley, pal.text);
+        let mut middle = rect.center().y;
+        if let Some(root) = &c.found {
+            let up = entry.path.parent().unwrap_or(root);
+            let place = up.strip_prefix(root).unwrap_or(up).to_string_lossy();
+            let line = Rect::from_min_max(pos2(left, middle + 2.0), pos2(end, rect.bottom() - 3.0));
+            label(p, line, if place.is_empty() { "En esta carpeta" } else { &place }, 12.0, pal.muted, Align::Min);
+            middle -= 8.0;
+        }
+        p.galley(pos2(left, middle - galley.size().y / 2.0), galley, pal.text);
         if folder {
-            let at = Rect::from_center_size(pos2(left + width + 14.0, rect.center().y), vec2(15.0, 15.0));
+            let at = Rect::from_center_size(pos2(left + width + 14.0, middle), vec2(15.0, 15.0));
             look::paint(p, at, look::NEXT, if on { pal.accent } else { pal.muted });
         }
         if let Some(x) = c.kind {
@@ -372,14 +389,16 @@ struct Columns {
     /// Borde derecho.
     size: f32,
     date: Option<f32>,
+    /// La carpeta en la que se ha buscado, si son resultados.
+    found: Option<PathBuf>,
 }
 
 impl Columns {
-    fn new(body: Rect, side: bool, roomy: bool) -> Self {
+    fn new(body: Rect, side: bool, roomy: bool, found: Option<PathBuf>) -> Self {
         let date = (!side && body.width() > 480.0).then(|| body.right() - 126.0);
         let size = date.map_or(body.right() - PAD, |d| d - 18.0);
         let kind = (!side && roomy && body.width() > 760.0).then_some(size - 290.0);
-        Self { name: body.left() + PAD, kind, size, date }
+        Self { name: body.left() + PAD, kind, size, date, found }
     }
 }
 
@@ -459,7 +478,20 @@ pub fn size(bytes: u64) -> String {
     unreachable!()
 }
 
-fn date(seconds: i64, year: i32) -> String {
+/// Con un punto cada tres cifras.
+pub fn thousands(n: usize) -> String {
+    let text = n.to_string();
+    let mut out = String::new();
+    for (i, c) in text.chars().enumerate() {
+        if i > 0 && (text.len() - i).is_multiple_of(3) {
+            out.push('.');
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub fn date(seconds: i64, year: i32) -> String {
     const MONTHS: [&str; 12] = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
     let Some(t) = Local.timestamp_opt(seconds, 0).single() else { return String::new() };
     let month = MONTHS[t.month0() as usize];
@@ -479,5 +511,6 @@ mod tests {
         assert_eq!(trail(Path::new("/a/b/c/d/e"), false)[2].1, Path::new("/a/b/c"));
         assert_eq!(size(1), "1 KB");
         assert_eq!(size(3 << 30), "3,0 GB");
+        assert_eq!([7, 1234, 223119].map(thousands), ["7", "1.234", "223.119"]);
     }
 }

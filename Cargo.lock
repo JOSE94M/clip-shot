@@ -765,6 +765,8 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "files-index",
+ "files-ops",
  "image",
  "jpeg-decoder",
  "md5",
