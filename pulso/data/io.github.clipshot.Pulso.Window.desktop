@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Pulso
+Comment=Monitor de recursos y temperaturas
+Exec=pulso-rs --window
+Icon=io.github.clipshot.Pulso
+Terminal=false
+Categories=System;Monitor;
+Keywords=CPU;GPU;RAM;Red;Temperatura;

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Pulso
+Comment=CPU, GPU, RAM y velocidad de red en el panel
+Exec=pulso-rs --applet
+Icon=io.github.clipshot.Pulso
+Terminal=false
+NoDisplay=true
+Categories=System;Monitor;
+Keywords=COSMIC;Applet;CPU;GPU;RAM;Red;
+X-CosmicApplet=true
