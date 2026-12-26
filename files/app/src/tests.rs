@@ -401,7 +401,9 @@ fn medir() {
     ui_kit::Theme::preset(4).activate().unwrap();
     let start = Instant::now();
     let cache = places::xdg("XDG_CACHE_HOME", ".cache").join("thumbnails");
-    let mut app = Files::new(vec![dir.into()], None, Config::default(), cache, "/no-hay-papelera".into());
+    let zoom = std::env::var("ZOOM").map_or(100, |z| z.parse().unwrap());
+    let config = Config { zoom, ..Config::default() };
+    let mut app = Files::new(vec![dir.into()], None, config, cache, "/no-hay-papelera".into());
     if let Some(side) = side {
         app.apply(Action::Enter(side.into()), 0.0);
     }
@@ -462,6 +464,82 @@ fn medir() {
     status.lines().filter(|l| l.starts_with("VmHWM") || l.starts_with("VmRSS")).for_each(|l| println!("{l}"));
 }
 
+#[test]
+fn el_zoom_agranda_los_archivos_sin_perder_el_sitio() {
+    let mut s = Screen::new("zoom");
+    for n in 0..150 {
+        fs::write(s.root.join(format!("foto {n:03}.jpg")), "no lo es").unwrap();
+        fs::write(s.root.join(format!("t{n:03}.txt")), "x").unwrap();
+    }
+    s.key(Modifiers::CTRL, Key::R);
+    let wheel = |s: &mut Screen, y: f32, modifiers| {
+        let unit = egui::MouseWheelUnit::Point;
+        let event = Event::MouseWheel { unit, delta: vec2(0.0, y), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers };
+        s.frame(vec![Event::ModifiersChanged(modifiers), event]);
+        s.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        s.settle();
+    };
+    let top = |s: &mut Screen| s.app.tab().main.layout.unwrap().top;
+    // Con el puntero en medio, ni las fotos ni la lista se van a otro sitio.
+    s.app.apply(Action::Expand(false), 0.0);
+    let middle = pos2(700.0, 500.0);
+    let under = |s: &mut Screen| {
+        // Puede caer justo entre dos fotos.
+        for step in [vec2(0.0, 0.0), vec2(0.0, 12.0), vec2(12.0, 0.0)] {
+            s.click(middle + step);
+            if s.picked() != "-" {
+                break;
+            }
+        }
+        s.frame(vec![Event::PointerMoved(middle)]);
+        s.picked()
+    };
+    for down in [500.0, 4000.0] {
+        s.frame(vec![Event::PointerMoved(middle)]);
+        wheel(&mut s, -down, Modifiers::NONE);
+        for _ in 0..40 {
+            s.frame(vec![]);
+        }
+        assert!(top(&mut s) > 400.0);
+        let mut name = under(&mut s);
+        for (key, zoom) in [(Key::Plus, 125), (Key::Plus, 150), (Key::Minus, 125), (Key::Minus, 100), (Key::Minus, 80), (Key::Num0, 100)] {
+            s.key(Modifiers::CTRL, key);
+            assert_eq!(s.app.zoom(), zoom);
+            if name.starts_with('t') {
+                assert_eq!(under(&mut s), name, "{zoom}");
+            } else {
+                // Cambia cuántas caben: la de antes está en la fila del puntero.
+                let number = |name: &str| name[5..8].parse::<i32>().unwrap();
+                let now = under(&mut s);
+                assert!(number(&now).abs_diff(number(&name)) < 9, "{zoom}: {name} {now}");
+                name = now;
+            }
+        }
+    }
+    // La rueda, por muescas o poco a poco, y no pasa de los extremos.
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let before = top(&mut s);
+    wheel(&mut s, 45.0, ctrl);
+    assert_eq!(s.app.zoom(), 125);
+    wheel(&mut s, -20.0, ctrl);
+    assert_eq!(s.app.zoom(), 125);
+    wheel(&mut s, -20.0, ctrl);
+    assert_eq!(s.app.zoom(), 100);
+    assert!((top(&mut s) - before).abs() < 60.0, "con Ctrl no se desplaza");
+    (0..9).for_each(|_| wheel(&mut s, 45.0, ctrl));
+    assert_eq!(s.app.zoom(), 300);
+    (0..9).for_each(|_| wheel(&mut s, -45.0, ctrl));
+    assert_eq!(s.app.zoom(), 80);
+    // Arriba del todo se queda arriba.
+    s.key(Modifiers::NONE, Key::Home);
+    s.key(Modifiers::CTRL, Key::Plus);
+    assert_eq!((top(&mut s), s.app.zoom()), (0.0, 100));
+    // Con una pregunta delante, no.
+    s.app.apply(Action::NewFolder, 0.0);
+    s.key(Modifiers::CTRL, Key::Plus);
+    assert_eq!(s.app.zoom(), 100);
+}
+
 /// Guarda en `SALIDA` cómo se ve cada parte, con la carpeta de `MEDIR`.
 #[test]
 #[ignore]
@@ -477,6 +555,14 @@ fn capturas() {
     s.settle();
     let save = |s: &mut Screen, name: &str| s.save(&format!("{out}/{name}.png"));
     let item = |name: &str| Item { path: Path::new(&dir).join(name), kind: Kind::of(name), side: false };
+    for (name, times) in [("80", 1), ("150", 3), ("300", 3)] {
+        (0..times).for_each(|_| s.app.apply(Action::Zoom(Some(name != "80")), 0.0));
+        save(&mut s, &format!("zoom-{name}"));
+        s.app.apply(Action::Enter(Path::new(&dir).join("Capturas")), 0.0);
+        save(&mut s, &format!("zoom-{name}-lado"));
+        s.app.apply(Action::CloseSide, 0.0);
+    }
+    s.app.apply(Action::Zoom(None), 0.0);
     s.app.apply(Action::NewTab(Path::new(&dir).join("Capturas")), 0.0);
     s.app.apply(Action::Tab(0), 0.0);
     s.app.apply(Action::Enter(Path::new(&dir).join("Capturas")), 0.0);

@@ -14,7 +14,7 @@ use crate::{
     places::{self, Location},
     preview::{Content, Preview},
     search::{FILTERS, Query, Search},
-    settings::{Config, Outcome, Settings},
+    settings::{Config, Outcome, Settings, ZOOMS},
     thumbs::Thumbs,
     net::{self, Share},
     usb::{self, Volume},
@@ -118,6 +118,8 @@ pub enum Action {
     CloseSide,
     Tiles,
     Hidden,
+    /// Más grande, más pequeño o, sin nada, el tamaño normal.
+    Zoom(Option<bool>),
     Reload,
     Tab(usize),
     NewTab(PathBuf),
@@ -262,6 +264,8 @@ pub struct Files {
     notice: Option<String>,
     last_click: Option<(Item, f64, Pos2)>,
     typed: (String, f64),
+    /// Lo girado de la rueda con Ctrl que aún no llega a un cambio de tamaño.
+    wheel: f32,
     done: bool,
     /// Queda algo por leer o por pintar.
     pub busy: bool,
@@ -306,6 +310,7 @@ impl Files {
             notice: None,
             last_click: None,
             typed: (String::new(), 0.0),
+            wheel: 0.0,
             done: false,
             busy: true,
         };
@@ -597,6 +602,14 @@ impl Files {
             Action::Hidden => {
                 self.order.hidden = !self.order.hidden;
                 self.select(self.current);
+            }
+            Action::Zoom(way) => {
+                let now = self.config.zoom_step();
+                self.config.zoom = match way {
+                    Some(true) => ZOOMS[(now + 1).min(ZOOMS.len() - 1)],
+                    Some(false) => ZOOMS[now.saturating_sub(1)],
+                    None => Config::default().zoom,
+                };
             }
             Action::Reload => {
                 self.places = places::load();
@@ -1052,6 +1065,7 @@ impl Files {
         let mut view = View {
             pal: *pal,
             order: self.order,
+            sizes: view::Sizes::new(ZOOMS[self.config.zoom_step()]),
             year: self.year,
             has_side: beside.is_some(),
             side: false,
@@ -1357,6 +1371,14 @@ impl Files {
         if self.choice.is_some() || self.is_asking() {
             return;
         }
+        if self.preview.is_none() {
+            for (key, way) in [(Key::Plus, Some(true)), (Key::Equals, Some(true)), (Key::Minus, Some(false)), (Key::Num0, None)] {
+                if hit(ctrl, key) {
+                    actions.push(Action::Zoom(way));
+                }
+            }
+            self.wheel_zoom(ui, actions);
+        }
         if self.preview.is_none() && hit(ctrl | Modifiers::SHIFT, Key::F) {
             return actions.push(Action::SearchWhole);
         }
@@ -1441,6 +1463,30 @@ impl Files {
                 self.arrow(key, extend, actions);
             }
         }
+    }
+
+    /// Ctrl y la rueda. Un ratón avisa por muescas y un panel táctil, poco a poco.
+    fn wheel_zoom(&mut self, ui: &Ui, actions: &mut Vec<Action>) {
+        const NOTCH: f32 = 30.0;
+        ui.input(|i| {
+            for event in &i.events {
+                let Event::MouseWheel { delta, modifiers, .. } = event else { continue };
+                if !modifiers.ctrl {
+                    self.wheel = 0.0;
+                    continue;
+                }
+                // Al cambiar de sentido se empieza de nuevo.
+                self.wheel = if self.wheel * delta.y < 0.0 { delta.y } else { self.wheel + delta.y };
+                if self.wheel.abs() >= NOTCH {
+                    actions.push(Action::Zoom(Some(self.wheel > 0.0)));
+                    self.wheel = 0.0;
+                }
+            }
+        });
+    }
+
+    pub fn zoom(&self) -> u32 {
+        self.config.zoom
     }
 
     fn arrow(&mut self, key: Key, extend: bool, actions: &mut Vec<Action>) {

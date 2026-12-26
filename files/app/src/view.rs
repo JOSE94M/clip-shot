@@ -30,6 +30,65 @@ const GAP: f32 = 8.0;
 const EDGE: f32 = 48.0;
 /// Fotos y vídeos, todos iguales. El ancho se ajusta un poco para llenar la fila.
 const TILE: egui::Vec2 = vec2(140.0, 92.0);
+/// Lo que mide cada cosa con el tamaño elegido. Las fotos crecen del todo; las
+/// filas, algo menos, y el texto, lo justo.
+#[derive(Clone, Copy)]
+pub struct Sizes {
+    zoom: u32,
+    tile: egui::Vec2,
+    row: f32,
+    /// El icono de una fila.
+    icon: f32,
+    /// Por cuánto se multiplican las letras y las columnas.
+    text: f32,
+}
+
+impl Sizes {
+    pub fn new(zoom: u32) -> Self {
+        let more = zoom as f32 / 100.0 - 1.0;
+        let row = (ROW * (1.0 + more * 0.6)).round();
+        let tile = (TILE * (1.0 + more)).round();
+        Self { zoom, tile, row, icon: row - 22.0, text: 1.0 + more * 0.25 }
+    }
+}
+
+/// Dónde ha quedado cada cosa en una carpeta.
+#[derive(Clone, Copy)]
+pub struct Layout {
+    zoom: u32,
+    across: usize,
+    shown: usize,
+    /// Lo que ocupa a lo ancho una fila de fotos.
+    room: f32,
+    /// Alto de una fila de fotos, de todas ellas y de los títulos.
+    step: f32,
+    photos: f32,
+    titles: f32,
+    row: f32,
+    /// Lo que se ha bajado.
+    pub top: f32,
+}
+
+impl Layout {
+    /// Cuánto hay que bajar para que siga a la misma altura lo que había en `at`.
+    fn follow(&self, old: &Self, Pos2 { x, y }: Pos2) -> f32 {
+        // Desde arriba del todo se sigue viendo el principio.
+        if old.top < 1.0 {
+            return 0.0;
+        }
+        let at = old.top + y;
+        let new = if at < old.photos && old.shown > 0 {
+            let line = (at / old.step).floor();
+            let column = ((x - PAD) / old.room * old.across as f32).clamp(0.0, old.across as f32 - 1.0);
+            let photo = (line as usize * old.across + column as usize).min(self.shown.saturating_sub(1));
+            ((photo / self.across) as f32 + (at / old.step - line)) * self.step
+        } else {
+            self.photos + self.titles + ((at - old.photos - old.titles) / old.row).max(0.0) * self.row
+        };
+        new - y
+    }
+}
+
 /// Lo que tarda en avisar de que está leyendo: antes solo parpadearía.
 const PATIENCE: Duration = Duration::from_millis(250);
 /// Con esto sin noticias de la red, algo pasa.
@@ -40,6 +99,7 @@ const HEAVY: u64 = 20 << 20;
 pub struct View<'a> {
     pub pal: Palette,
     pub order: Order,
+    pub sizes: Sizes,
     pub year: i32,
     pub has_side: bool,
     /// Esta es la de al lado.
@@ -97,31 +157,44 @@ impl View<'_> {
         }
 
         let room = area.width() - 2.0 * PAD + GAP;
-        let across = ((room / (TILE.x + GAP)).round() as usize).max(1);
-        let cell = vec2(room / across as f32 - GAP, TILE.y);
+        let Sizes { zoom, tile, row: high, .. } = self.sizes;
+        let across = ((room / (tile.x + GAP)).round() as usize).max(1);
+        let cell = vec2(room / across as f32 - GAP, tile.y);
         // Con ficheros debajo, las fotos no pueden mandarlos a miles de puntos.
-        let limit = across * if across < 5 { 3 } else { 2 };
+        let limit = across * if across < 5 && zoom < 150 { 3 } else { 2 };
         let folded = !pane.expanded && !pane.rows.is_empty() && pane.media.len() > limit;
         let shown = if folded { limit } else { pane.media.len() };
         (pane.across, pane.shown) = (across, shown);
         let step = cell.y + GAP;
         let photos = if shown == 0 { 0.0 } else { shown.div_ceil(across) as f32 * step + 10.0 };
         let titles = if pane.rows.is_empty() { 0.0 } else { TITLES };
-        let height = photos + titles + pane.rows.len() as f32 * ROW + 8.0;
-        let reveal = std::mem::take(&mut pane.reveal);
+        let height = photos + titles + pane.rows.len() as f32 * high + 8.0;
+        let mut reveal = std::mem::take(&mut pane.reveal);
+        let mut layout = Layout { zoom, across, shown, room, step, photos, titles, row: high, top: 0.0 };
+        // Al cambiar el tamaño, lo que hay bajo el puntero no se mueve de ahí.
+        let moved = pane.layout.filter(|old| old.zoom != zoom).map(|old| {
+            let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| area.contains(*p)).unwrap_or(area.min);
+            layout.follow(&old, (at - area.min).to_pos2()).min(height - area.height()).max(0.0)
+        });
+        reveal &= moved.is_none();
 
         let salt = (self.side, &pane.dir);
         let mut child = ui.new_child(UiBuilder::new().max_rect(area).id_salt(salt));
         child.shrink_clip_rect(area);
-        ScrollArea::vertical().id_salt(salt).auto_shrink(false).show_viewport(&mut child, |ui, seen| {
+        let mut scroll = ScrollArea::vertical().id_salt(salt).auto_shrink(false);
+        if let Some(top) = moved {
+            scroll = scroll.vertical_scroll_offset(top);
+        }
+        scroll.show_viewport(&mut child, |ui, seen| {
             ui.set_height(height);
+            layout.top = seen.top();
             let origin = pos2(area.left(), area.top() - seen.top());
             let place = |n: usize| {
                 let min = origin + vec2(PAD + (n % across) as f32 * (cell.x + GAP), (n / across) as f32 * step);
                 Rect::from_min_size(min, cell)
             };
             let first = origin.y + photos + titles;
-            let line = |n: usize| Rect::from_min_size(pos2(area.left(), first + n as f32 * ROW), vec2(area.width(), ROW));
+            let line = |n: usize| Rect::from_min_size(pos2(area.left(), first + n as f32 * high), vec2(area.width(), high));
             if reveal && let Some(picked) = &pane.picked {
                 let is = |i: &u32| &pane.entries[*i as usize].path == picked;
                 let tile = pane.media[..shown].iter().position(is).map(|n| place(n).expand(GAP));
@@ -153,9 +226,9 @@ impl View<'_> {
                 let more = (folded && n + 1 == shown).then(|| pane.media.len() - shown + 1);
                 self.tile(ui, rect, entry, pane.chosen.contains(&entry.path), more);
             }
-            let from = ((area.top() - first) / ROW).max(0.0) as usize;
-            let to = (((area.bottom() - first) / ROW).ceil().max(0.0) as usize).min(pane.rows.len());
-            let columns = Columns::new(area, self.side, !self.has_side, pane.found.then(|| pane.dir.clone()));
+            let from = ((area.top() - first) / high).max(0.0) as usize;
+            let to = (((area.bottom() - first) / high).ceil().max(0.0) as usize).min(pane.rows.len());
+            let columns = Columns::new(area, self.sizes, self.side, !self.has_side, pane.found.then(|| pane.dir.clone()));
             for n in from.min(to)..to {
                 let entry = &pane.entries[pane.rows[n] as usize];
                 self.row(ui, line(n), entry, &columns, pane.chosen.contains(&entry.path));
@@ -172,6 +245,7 @@ impl View<'_> {
                 self.titles(ui, rect, &columns);
             }
         });
+        pane.layout = Some(layout);
     }
 
     /// Cabecera: subir, ruta y número de elementos.
@@ -266,7 +340,7 @@ impl View<'_> {
         let r = ui.interact(rect, Id::unique(("pieza", self.side, &entry.path)), Sense::CLICK | Sense::DRAG);
         if !self.picture(p, rect, 12, entry) {
             p.rect_filled(rect, 12.0, pal.card);
-            let icon = Rect::from_center_size(rect.center() - vec2(0.0, 8.0), vec2(30.0, 30.0));
+            let icon = Rect::from_center_size(rect.center() - vec2(0.0, 8.0), egui::Vec2::splat(self.sizes.icon + 7.0));
             look::paint_kind(p, icon, entry.kind, pal.accent);
         }
         if let Some(more) = more {
@@ -278,7 +352,7 @@ impl View<'_> {
             return;
         }
         let (fill, ink) = if on && self.active { (pal.accent, pal.on_accent) } else { (pal.bg, pal.text) };
-        let galley = p.layout_job(elided(&entry.name, FontId::proportional(12.5), ink, rect.width() - 32.0));
+        let galley = p.layout_job(elided(&entry.name, FontId::proportional(12.5 * self.sizes.text), ink, rect.width() - 32.0));
         let size = galley.size() + vec2(16.0, 8.0);
         let tag = Rect::from_min_size(pos2(rect.left() + 8.0, rect.bottom() - 8.0 - size.y), size);
         p.rect_filled(tag, 6.0, fill);
@@ -358,34 +432,35 @@ impl View<'_> {
             p.rect_filled(rect, 0.0, pal.card);
         }
         p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, pal.card));
-        let icon = snap(ui, Rect::from_center_size(pos2(c.name + 12.0, rect.center().y), vec2(23.0, 23.0)));
+        let Sizes { icon: side, text: big, .. } = self.sizes;
+        let icon = snap(ui, Rect::from_center_size(pos2(c.name + side / 2.0 + 0.5, rect.center().y), vec2(side, side)));
         if !self.picture(p, icon, 5, entry) {
             look::paint_kind(p, icon, entry.kind, pal.accent);
         }
         let folder = entry.kind == Kind::Folder;
-        let end = c.kind.unwrap_or(c.size - 96.0) - 12.0;
-        let left = c.name + 37.0;
-        let room = end - left - if folder { 22.0 } else { 0.0 };
-        let galley = p.layout_job(elided(&entry.name, FontId::proportional(14.5), pal.text, room));
+        let end = c.kind.unwrap_or(c.size - 96.0 * big) - 12.0;
+        let left = c.name + side + 14.0;
+        let room = end - left - if folder { 22.0 * big } else { 0.0 };
+        let galley = p.layout_job(elided(&entry.name, FontId::proportional(14.5 * big), pal.text, room));
         let width = galley.size().x;
         let mut middle = rect.center().y;
         if let Some(root) = &c.found {
             let up = entry.path.parent().unwrap_or(root);
             let whole = root == Path::new("/");
             let place = if whole { up } else { up.strip_prefix(root).unwrap_or(up) }.to_string_lossy();
-            let line = Rect::from_min_max(pos2(left, middle + 2.0), pos2(end, rect.bottom() - 3.0));
-            label(p, line, if place.is_empty() { "En esta carpeta" } else { &place }, 12.0, pal.muted, Align::Min);
-            middle -= 8.0;
+            let line = Rect::from_min_max(pos2(left, middle + 2.0 * big), pos2(end, middle + 19.5 * big));
+            label(p, line, if place.is_empty() { "En esta carpeta" } else { &place }, 12.0 * big, pal.muted, Align::Min);
+            middle -= 8.0 * big;
         }
         p.galley(pos2(left, middle - galley.size().y / 2.0), galley, pal.text);
         if folder {
-            let at = Rect::from_center_size(pos2(left + width + 14.0, middle), vec2(15.0, 15.0));
+            let at = Rect::from_center_size(pos2(left + width + 14.0 * big, middle), egui::Vec2::splat(15.0 * big));
             look::paint(p, at, look::NEXT, if on { pal.accent } else { pal.muted });
         }
         if let Some(x) = c.kind {
-            p.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, entry.kind.name(), FontId::proportional(14.0), pal.muted);
+            p.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, entry.kind.name(), FontId::proportional(14.0 * big), pal.muted);
         }
-        let mono = FontId::monospace(12.5);
+        let mono = FontId::monospace(12.5 * big);
         p.text(pos2(c.size, rect.center().y), Align2::RIGHT_CENTER, amount(entry), mono.clone(), pal.muted);
         if let Some(x) = c.date {
             p.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, date(entry.modified, self.year), mono, pal.muted);
@@ -441,10 +516,10 @@ struct Columns {
 }
 
 impl Columns {
-    fn new(body: Rect, side: bool, roomy: bool, found: Option<PathBuf>) -> Self {
-        let date = (!side && body.width() > 480.0).then(|| body.right() - 126.0);
+    fn new(body: Rect, Sizes { text: big, .. }: Sizes, side: bool, roomy: bool, found: Option<PathBuf>) -> Self {
+        let date = (!side && body.width() > 480.0 * big).then(|| body.right() - 126.0 * big);
         let size = date.map_or(body.right() - PAD, |d| d - 18.0);
-        let kind = (!side && roomy && body.width() > 760.0).then_some(size - 290.0);
+        let kind = (!side && roomy && body.width() > 760.0 * big).then_some(size - 290.0 * big);
         Self { name: body.left() + PAD, kind, size, date, found }
     }
 }

@@ -262,6 +262,8 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
 
         let ctx = egui::Context::default();
         crate::dark_theme(&ctx);
+        // Ctrl y + agrandaría lo dibujado, pero no la ventana: se saldría.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let (waker, here) = (wake.clone(), std::thread::current().id());
         ctx.set_request_repaint_callback(move |_| {
             // Lo que se pide al dibujar ya sale en `repaint_delay`.

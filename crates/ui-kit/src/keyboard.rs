@@ -225,6 +225,8 @@ fn key_from_sym(sym: u32) -> Option<Key> {
         0x20 => Key::Space,
         0xffbe..=0xffc9 => return Key::from_name(&format!("F{}", sym - 0xffbd)),
         0x21..=0x7e => return Key::from_name(&(sym as u8 as char).to_ascii_uppercase().to_string()),
+        0xffab => Key::Plus,
+        0xffad => Key::Minus,
         0xffb0..=0xffb9 => return Key::from_name(&(sym - 0xffb0).to_string()),
         _ => return None,
     })

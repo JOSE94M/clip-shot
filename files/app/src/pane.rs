@@ -4,6 +4,7 @@ use crate::{
     Waker,
     folder::{self, By, Entry, Message},
     net,
+    view::Layout,
     watch::{Watch, Watcher},
 };
 use std::{
@@ -61,6 +62,8 @@ pub struct Pane {
     /// Piezas por fila y en total que enseñaba el último fotograma.
     pub across: usize,
     pub shown: usize,
+    /// Cómo se colocó, para no perder el sitio al cambiar el tamaño.
+    pub layout: Option<Layout>,
     incoming: Option<Receiver<Message>>,
     /// Al releer, la lista nueva se junta aquí para no dejar la vista en blanco.
     fresh: Option<Vec<Entry>>,
@@ -100,6 +103,7 @@ impl Pane {
             disk: (0, 0),
             across: 1,
             shown: 0,
+            layout: None,
             fresh: None,
             watch: None,
             stale: false,

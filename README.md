@@ -63,6 +63,8 @@ Los avisos suenan aunque la ventana esté cerrada: los lanza systemd con `clock-
 
 Comprimir y extraer, las miniaturas de PDF y vídeo, los USB y las carpetas de red usan programas del sistema (7zip, poppler, ffmpeg, udisks2, GVfs). Si falta uno, lo demás funciona igual. No comprime ni extrae con contraseña.
 
+Ctrl y la rueda, o Ctrl y `+` o `-`, cambian el tamaño de los archivos entre el 80 y el 300 %, y Ctrl+0 vuelve al normal. Se recuerda para la próxima vez y también está en Ajustes → Vista.
+
 ## Cómo está hecho
 
 - `crates/ui-kit`: ventana Wayland (`wl_shm`) y egui pintado por software.
