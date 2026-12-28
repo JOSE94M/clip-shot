@@ -34,15 +34,23 @@ jobs:
       - name: Programas que usan las pruebas
         run: |
           sudo apt-get update -q
-          sudo apt-get install -qy --no-install-recommends libxkbcommon0 7zip pigz zstd poppler-utils ffmpeg bubblewrap libglib2.0-bin
+          sudo apt-get install -qy --no-install-recommends libxkbcommon0 7zip pigz zstd poppler-utils ghostscript ffmpeg bubblewrap libglib2.0-bin
           # Ubuntu no deja a bwrap crear su espacio aislado sin esto.
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Pruebas
-        run: XDG_CONFIG_HOME="$(mktemp -d)" cargo test --workspace --locked --no-fail-fast
+        # En memoria: cada copia espera a que se vuelque el disco entero, y
+        # aquí está lleno de lo recién compilado.
+        run: |
+          cargo test --workspace --locked --no-run
+          export TMPDIR="$(mktemp -d -p /dev/shm)"
+          XDG_CONFIG_HOME="$(mktemp -d)" cargo test --workspace --locked --no-fail-fast
       - name: Operaciones con archivos, aisladas
-        run: cargo test --locked -p files-ops --test isolated -- --ignored
+        run: |
+          cargo test --locked -p files-ops --test isolated --no-run
+          sync
+          cargo test --locked -p files-ops --test isolated -- --ignored
       - name: Pulso
         working-directory: pulso
         run: |
