@@ -44,6 +44,7 @@ jobs:
         # aquí está lleno de lo recién compilado.
         run: |
           cargo test --workspace --locked --no-run
+          sync
           export TMPDIR="$(mktemp -d -p /dev/shm)"
           XDG_CONFIG_HOME="$(mktemp -d)" cargo test --workspace --locked --no-fail-fast
       - name: Operaciones con archivos, aisladas

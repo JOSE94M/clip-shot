@@ -33,7 +33,7 @@ fn contender(dir: &Path, name: &str, create: bool) {
     fs::write(dir.join(format!("{name}.listo")), []).unwrap();
     wait(&dir.join("salida"));
     let task = Task::start(Trash::new(dir.join("papelera")), vec![operation]).unwrap();
-    let result = match task.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+    let result = match task.events.recv_timeout(Duration::from_secs(60)).unwrap() {
         Event::Error { error: e, .. } if e.kind() == io::ErrorKind::AlreadyExists => "ocupado",
         Event::Completed { .. } => "creado",
         other => panic!("Evento inesperado {other:?}"),

@@ -7,6 +7,9 @@ use std::os::unix::{
 use std::time::Duration;
 use tempfile::{TempDir, tempdir};
 
+/// Solo para detectar cuelgues: una copia espera al disco, que puede ir lento.
+const PATIENCE: Duration = Duration::from_secs(60);
+
 struct Case {
     dir: TempDir,
     src: PathBuf,
@@ -61,7 +64,7 @@ fn finish(task: Task) -> io::Result<Option<Undo>> {
     let mut undo = None;
     let mut error = None;
     loop {
-        match task.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+        match task.events.recv_timeout(PATIENCE).unwrap() {
             Event::Completed { undo: token, .. } => undo = token,
             Event::Error { error: e, .. } => error = Some(e),
             Event::Finished { cancelled } => {
@@ -176,7 +179,7 @@ fn si_cambia_el_origen_a_mitad_no_se_publica_ni_se_borra() {
 }
 
 fn next(task: &Task) -> Event {
-    task.events.recv_timeout(Duration::from_secs(5)).unwrap()
+    task.events.recv_timeout(PATIENCE).unwrap()
 }
 
 fn conflict(task: &Task, decision: Decision) {
@@ -380,10 +383,10 @@ fn pausa_reanuda_o_cancela_sin_bloquear_otra_tarea() {
         let (release, go) = channel();
         let task = c.transfer(false, move || {
             ready.send(()).unwrap();
-            go.recv_timeout(Duration::from_secs(5)).unwrap();
+            go.recv_timeout(PATIENCE).unwrap();
             Ok(())
         });
-        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        wait.recv_timeout(PATIENCE).unwrap();
         task.pause();
         release.send(()).unwrap();
         assert!(matches!(
@@ -827,12 +830,12 @@ fn cancelar_borrado_detiene_la_siguiente_entrada() {
     let task = Task::spawn(c.trash(), vec![Operation::Delete(c.src.clone())], |w| {
         w.after_step = Some(Box::new(move || {
             ready.send(()).unwrap();
-            go.recv_timeout(Duration::from_secs(5)).unwrap();
+            go.recv_timeout(PATIENCE).unwrap();
             Ok(())
         }));
     })
     .unwrap();
-    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    wait.recv_timeout(PATIENCE).unwrap();
     task.cancel();
     release.send(()).unwrap();
     assert!(matches!(next(&task), Event::Finished { cancelled: true }));
