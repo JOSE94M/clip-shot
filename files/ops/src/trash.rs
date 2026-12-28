@@ -34,7 +34,9 @@ pub(crate) struct Receipt {
     info_state: Stamp,
 }
 
-fn private_dir(path: &Path, create: bool) -> io::Result<()> {
+/// Una carpeta de verdad y del usuario, como pide GIO. Los permisos no cuentan:
+/// otros programas crean la personal en 775, y en NTFS o exFAT no los hay.
+fn own_dir(path: &Path, create: bool) -> io::Result<()> {
     if create
         && let Err(e) = fs::DirBuilder::new().mode(0o700).create(path)
         && e.kind() != io::ErrorKind::AlreadyExists
@@ -42,8 +44,10 @@ fn private_dir(path: &Path, create: bool) -> io::Result<()> {
         return Err(e);
     }
     let m = fs::symlink_metadata(path)?;
-    if !m.is_dir() || m.uid() != geteuid().as_raw() || m.mode() & 0o022 != 0 {
-        return Err(io::Error::other("Carpeta de papelera insegura"));
+    if !m.is_dir() || m.uid() != geteuid().as_raw() {
+        return Err(io::Error::other(
+            "La papelera es de otro usuario o no es una carpeta",
+        ));
     }
     Ok(())
 }
@@ -114,7 +118,7 @@ impl Trash {
             let shared = top.join(".Trash");
             let uid = geteuid().as_raw();
             let dir = shared.join(uid.to_string());
-            if shared_ok(&shared) && private_dir(&dir, true).is_ok() {
+            if shared_ok(&shared) && own_dir(&dir, true).is_ok() {
                 return Ok((dir, Some(top)));
             }
             return Ok((top.join(format!(".Trash-{uid}")), Some(top)));
@@ -134,12 +138,12 @@ impl Trash {
                 .mode(0o700)
                 .create(parent(&root)?)?;
         }
-        private_dir(&root, true).at(&root)?;
+        own_dir(&root, true).at(&root)?;
         separate(path, &root)?;
         let info_dir = root.join("info");
         let files = root.join("files");
-        private_dir(&info_dir, true).at(&info_dir)?;
-        private_dir(&files, true).at(&files)?;
+        own_dir(&info_dir, true).at(&info_dir)?;
+        own_dir(&files, true).at(&files)?;
         let stored = match volume {
             Some(top) => path.strip_prefix(top).map_err(io::Error::other)?,
             None => path,
@@ -229,9 +233,9 @@ impl Trash {
         if parent(info)? != root.join("info") {
             return Err(io::Error::other("Ficha fuera de info"));
         }
-        private_dir(root, false)?;
-        private_dir(parent(info)?, false)?;
-        private_dir(&root.join("files"), false)?;
+        own_dir(root, false)?;
+        own_dir(parent(info)?, false)?;
+        own_dir(&root.join("files"), false)?;
         let name = info
             .file_name()
             .and_then(|n| n.as_bytes().strip_suffix(b".trashinfo"))

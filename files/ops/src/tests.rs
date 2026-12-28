@@ -490,6 +490,58 @@ fn papelera_de_volumen_compartida_o_privada_y_restauracion_externa() {
 }
 
 #[test]
+fn papelera_abierta_al_grupo_o_en_un_disco_sin_permisos() {
+    // Pop!_OS deja la personal en 775 si la crea un programa con su umask, y
+    // en NTFS todo sale en 777. Es del usuario: sirve, y no se le cambia nada.
+    let uid = rustix::process::geteuid().as_raw();
+    for (external, mode) in [(false, 0o775), (true, 0o777)] {
+        let c = Case::new();
+        let volume = c.dir.path().join("volumen");
+        fs::create_dir(&volume).unwrap();
+        let (trash, root, path) = if external {
+            let root = volume.join(format!(".Trash-{uid}"));
+            (c.trash().with_volume(&volume), root, volume.join("dato"))
+        } else {
+            (c.trash(), c.dir.path().join("papelera"), c.src.clone())
+        };
+        let dirs = [root.clone(), root.join("info"), root.join("files")];
+        for dir in &dirs {
+            fs::create_dir(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let run = |op| finish(Task::start(trash.clone(), vec![op]).unwrap()).unwrap();
+        for by_card in [false, true] {
+            fs::write(&path, "abc").unwrap();
+            let undo = run(Operation::Trash(path.clone())).unwrap();
+            assert!(!path.exists());
+            let mut info = root.join("info").join(path.file_name().unwrap());
+            info.as_mut_os_string().push(".trashinfo");
+            run(if by_card {
+                Operation::Restore(info)
+            } else {
+                Operation::Undo(undo)
+            });
+            assert_eq!(fs::read(&path).unwrap(), b"abc");
+        }
+        for dir in &dirs {
+            assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, mode);
+        }
+    }
+}
+
+#[test]
+fn la_papelera_no_puede_ser_un_enlace() {
+    let c = Case::new();
+    let other = c.dir.path().join("otra");
+    fs::create_dir(&other).unwrap();
+    symlink(&other, c.dir.path().join("papelera")).unwrap();
+    fs::write(&c.src, "abc").unwrap();
+    assert!(c.run(Operation::Trash(c.src.clone())).is_err());
+    assert_eq!(fs::read(&c.src).unwrap(), b"abc");
+    assert_eq!(fs::read_dir(other).unwrap().count(), 0);
+}
+
+#[test]
 fn movimiento_entre_dos_puntos_de_montaje_si_estan_disponibles() {
     let mut c = Case::new();
     let other = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();

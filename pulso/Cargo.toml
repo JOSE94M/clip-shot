@@ -1,6 +1,6 @@
 [package]
 name = "pulso-rs"
-version = "0.7.0"
+version = "0.7.1"
 license = "MIT"
 edition = "2024"
 description = "Monitor de CPU, GPU, RAM y red para el panel de COSMIC"
