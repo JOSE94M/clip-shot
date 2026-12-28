@@ -86,7 +86,7 @@ const HANDLE: f32 = 9.0;
 const MIN_SIZE: f32 = 4.0;
 
 fn colors(rgba: Vec<u8>) -> Vec<Color32> {
-    rgba.chunks_exact(4).map(|c| Color32::from_rgb(c[0], c[1], c[2])).collect()
+    rgba.as_chunks::<4>().0.iter().map(|c| Color32::from_rgb(c[0], c[1], c[2])).collect()
 }
 
 fn darken(px: &[Color32]) -> Vec<Color32> {

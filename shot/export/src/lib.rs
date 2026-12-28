@@ -25,7 +25,7 @@ pub struct Picture {
 pub fn encode(pic: &Picture, format: Format, jpeg_quality: u8) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let (w, h) = (pic.width, pic.height);
-    let rgb = || pic.rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect::<Vec<u8>>();
+    let rgb = || pic.rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect::<Vec<u8>>();
     match format {
         Format::Png => {
             use codecs::png::{CompressionType, FilterType, PngEncoder};

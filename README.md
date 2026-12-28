@@ -6,15 +6,15 @@ Historial del portapapeles, capturas con anotaciones, reloj con cuentas atrás y
 
 ## Instalar
 
+Son independientes: instala solo las que quieras. En Ubuntu 24.04, Pop!_OS 24.04 o posteriores, descarga su `.deb` de la [última versión](https://github.com/JOSE94M/clip-shot/releases/latest) y, en la carpeta de la descarga:
+
 ```bash
-./packaging/deb.sh
-sudo apt install ./dist/clip-rs_0.7.0_amd64.deb ./dist/shot-rs_0.7.0_amd64.deb ./dist/clock-rs_0.7.0_amd64.deb ./dist/files-rs_0.7.0_amd64.deb
-clip-rs autostart on
+sudo apt install ./clip-rs_*_amd64.deb
 ```
 
-Para hacer solo uno: `./packaging/deb.sh files-rs`.
+Para que clip-rs arranque con la sesión: `clip-rs autostart on`.
 
-El monitor de recursos para la barra, [Pulso](pulso/README.md), se compila aparte: `cd pulso && ./instalar.sh`.
+Para compilarlas, con [Rust](https://rustup.rs) instalado, `./packaging/deb.sh` deja los paquetes en `dist/`; con un nombre detrás, solo ese: `./packaging/deb.sh files-rs`. El monitor de recursos para la barra, [Pulso](pulso/README.md), se compila aparte: `./pulso/instalar.sh --deb` lo deja en `pulso/dist/`.
 
 En Arch o CachyOS: `cd packaging && makepkg -si`.
 

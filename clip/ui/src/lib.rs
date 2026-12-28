@@ -62,11 +62,13 @@ const TABS: [(Tab, &str); 5] = [
     (Tab::Files, "Archivos"),
 ];
 
+type Thumb<'a> = Box<dyn Fn(&str) -> Option<Vec<u8>> + 'a>;
+
 pub struct Popup<'a> {
     entries: Vec<Entry>,
     /// Índices de `entries` que se ven, ya ordenados.
     visible: Vec<usize>,
-    thumb: Box<dyn Fn(&str) -> Option<Vec<u8>> + 'a>,
+    thumb: Thumb<'a>,
     thumbs: HashMap<i64, Option<TextureHandle>>,
     act: Box<dyn FnMut(Action) + 'a>,
     matcher: Matcher,

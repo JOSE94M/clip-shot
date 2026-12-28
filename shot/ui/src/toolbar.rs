@@ -80,7 +80,7 @@ pub(crate) fn show(app: &mut Overlay, ui: &mut egui::Ui, sel: Rect) -> bool {
                 app.redo();
             }
             ui.add_space(8.0);
-            let actions: [(&str, Request, fn(&Painter, Rect, Color32)); 4] = [
+            let actions: [(&str, Request, Icon); 4] = [
                 ("Fijar en pantalla", Request::Pin, pin_icon),
                 ("Guardar (Ctrl+S)", Request::Save, save_icon),
                 ("Copiar (Ctrl+C o Intro)", Request::Copy, copy_icon),
@@ -97,6 +97,8 @@ pub(crate) fn show(app: &mut Overlay, ui: &mut egui::Ui, sel: Rect) -> bool {
     let over = ui.ctx().input(|i| i.pointer.latest_pos()).is_some_and(|q| rect.contains(q));
     over || ui.ctx().is_pointer_over_egui() && egui::Popup::is_any_open(ui.ctx())
 }
+
+type Icon = fn(&Painter, Rect, Color32);
 
 fn options(app: &mut Overlay, ui: &mut egui::Ui) {
     let before = app.style;
@@ -129,7 +131,8 @@ fn options(app: &mut Overlay, ui: &mut egui::Ui) {
             ui.checkbox(&mut app.style.pill, "Fondo");
         }
         Tool::Move if app.picked.is_some() => {
-            if ui.button("Borrar").clicked() {
+            let delete = ui.button("Borrar");
+            if delete.clicked() {
                 app.delete_picked();
             }
         }

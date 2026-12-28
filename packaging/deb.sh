@@ -39,7 +39,7 @@ CONTROL
     rm -r "$root"
 }
 
-package clip-rs "Historial del portapapeles nativo para Wayland" "gnome-keyring | kwalletmanager, shot-rs"
-package shot-rs "Capturas de pantalla con anotaciones para Wayland" "clip-rs, xdg-utils"
+package clip-rs "Historial del portapapeles nativo para Wayland" "gnome-keyring | kwalletmanager"
+package shot-rs "Capturas de pantalla con anotaciones para Wayland" "xdg-utils"
 package clock-rs "Cuentas atrás y alarmas para Wayland" "sound-theme-freedesktop, pipewire-bin | pulseaudio-utils"
 package files-rs "Gestor de archivos ligero para Wayland" "7zip, pigz, zstd, poppler-utils, ffmpeg, udisks2, libglib2.0-bin"

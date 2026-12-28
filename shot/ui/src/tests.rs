@@ -80,7 +80,7 @@ fn copiar_entrega_el_recorte_exacto_sin_marcos_ni_barra() {
         panic!("debía copiar")
     };
     assert_eq!((shot.width, shot.height, shot.x, shot.y), (600, 400, 100, 100));
-    assert!(shot.rgba.chunks_exact(4).all(|p| matches!(p, [60, 60, 70, 255] | [235, 235, 245, 255])));
+    assert!(shot.rgba.as_chunks::<4>().0.iter().all(|p| matches!(p, [60, 60, 70, 255] | [235, 235, 245, 255])));
 }
 
 #[test]

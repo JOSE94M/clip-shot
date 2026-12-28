@@ -25,14 +25,14 @@ _install() {
 package_clip-rs() {
     pkgdesc="Historial del portapapeles nativo para Wayland"
     depends=(gcc-libs libxkbcommon)
-    optdepends=("shot-rs: capturas de pantalla" "gnome-keyring: guardar la clave del historial")
+    optdepends=("gnome-keyring: guardar la clave del historial")
     _install clip-rs
 }
 
 package_shot-rs() {
     pkgdesc="Capturas de pantalla con anotaciones para Wayland"
     depends=(gcc-libs libxkbcommon)
-    optdepends=("clip-rs: historial del portapapeles" "xdg-utils: abrir la captura guardada")
+    optdepends=("xdg-utils: abrir la captura guardada")
     _install shot-rs
 }
 

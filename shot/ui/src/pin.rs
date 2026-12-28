@@ -18,7 +18,7 @@ pub struct Pin {
 impl Pin {
     pub fn new(shot: Shot) -> Self {
         Self {
-            pixels: shot.rgba.chunks_exact(4).map(|c| Color32::from_rgb(c[0], c[1], c[2])).collect(),
+            pixels: shot.rgba.as_chunks::<4>().0.iter().map(|c| Color32::from_rgb(c[0], c[1], c[2])).collect(),
             width: shot.width as usize,
             height: shot.height as usize,
             pos: (shot.x, shot.y),

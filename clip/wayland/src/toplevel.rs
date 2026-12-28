@@ -40,7 +40,7 @@ pub fn bind(globals: &GlobalList, qh: &QueueHandle<State>, st: &mut State) {
 }
 
 fn is_active(state: &[u8]) -> bool {
-    state.chunks_exact(4).any(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) == ACTIVATED)
+    state.as_chunks().0.iter().any(|b| u32::from_ne_bytes(*b) == ACTIVATED)
 }
 
 impl State {

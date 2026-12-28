@@ -247,7 +247,7 @@ impl Grab {
         let mut pixels = Vec::with_capacity(w as usize * h as usize * 4);
         let rows = map.bytes().chunks_exact(self.stride as usize);
         let mut push = |row: &[u8]| {
-            let row = row[..w as usize * 4].chunks_exact(4);
+            let row = row[..w as usize * 4].as_chunks::<4>().0.iter();
             if bgr {
                 pixels.extend(row.flat_map(|p| [p[2], p[1], p[0], 255]));
             } else {
@@ -457,7 +457,7 @@ impl Dispatch<ZcosmicToplevelHandleV1, Option<ExtForeignToplevelHandleV1>> for S
     ) {
         const ACTIVATED: u32 = 2;
         if let cosmic_handle::Event::State { state } = ev
-            && state.chunks_exact(4).any(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) == ACTIVATED)
+            && state.as_chunks().0.iter().any(|b| u32::from_ne_bytes(*b) == ACTIVATED)
         {
             st.active = ext.clone();
         }
