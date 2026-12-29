@@ -77,6 +77,9 @@ El ojo de la barra o Ctrl+H enseñan y esconden los archivos ocultos, también a
 |---|---|
 | Ctrl+Mayús+T, Ctrl+Mayús+W | Abrir otra en la misma carpeta, cerrar |
 | Ctrl+Tab | La siguiente; con Mayús, la anterior |
+| Ctrl+Mayús+D, Ctrl+Mayús+E | Partir la pantalla a la derecha o abajo; la raya se arrastra |
+| Ctrl+Mayús y flechas | Pasar a la que está al lado |
+| Ctrl+Mayús+S | Guardar la terminal, con su nombre y su carpeta, o dejar de guardarla |
 | Ctrl+Mayús+L | Mostrar u ocultar la lista |
 | Ctrl+Mayús+R | Ponerle nombre; también con doble clic en la lista |
 | Ctrl+Mayús+H | Historial a la derecha: busca, y al pinchar una orden la pega sin ejecutarla |
@@ -84,7 +87,9 @@ El ojo de la barra o Ctrl+H enseñan y esconden los archivos ocultos, también a
 | Ctrl+Mayús+C, Ctrl+Mayús+V | Copiar y pegar; el botón derecho y Ctrl+V también pegan |
 | Ctrl y `+`, `-` o la rueda | Tamaño de la letra |
 
-Pregunta antes de cerrar algo en marcha y antes de pegar varias líneas que se ejecutarían solas. Ctrl+V se puede dejar para los programas en Ajustes → Uso. Los emojis salen en un color.
+Pregunta antes de cerrar algo en marcha y antes de pegar varias líneas que se ejecutarían solas. Ctrl+V se puede dejar para los programas en Ajustes → Uso. Los emojis salen en color si está Noto Color Emoji (o la que use el sistema, si trae imágenes PNG).
+
+En la lista, una raya une las que se ven juntas y el botón derecho abre un menú con todo lo anterior. Las guardadas que no están abiertas salen debajo: con un clic se abren en su carpeta. Se guardan en `~/.config/term-rs/guardadas.toml`.
 
 Con bash, cada orden lleva una señal al margen (en marcha, bien o con error) y, a la derecha, el código de error y lo que ha tardado si pasa de un segundo. Al pasar el ratón por su línea salen el tiempo exacto y dos botones: copiarla y ponerla otra vez en la línea, sin ejecutarla. No toca `~/.bashrc`; dentro de `ssh` o de otro shell no hay señales.
 

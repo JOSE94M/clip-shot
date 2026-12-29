@@ -43,4 +43,4 @@ package clip-rs "Historial del portapapeles nativo para Wayland" "gnome-keyring 
 package shot-rs "Capturas de pantalla con anotaciones para Wayland" "xdg-utils"
 package clock-rs "Cuentas atrás y alarmas para Wayland" "sound-theme-freedesktop, pipewire-bin | pulseaudio-utils"
 package files-rs "Gestor de archivos ligero para Wayland" "7zip, pigz, zstd, poppler-utils, ffmpeg, udisks2, libglib2.0-bin"
-package term-rs "Terminal ligera para Wayland" "fontconfig, fonts-dejavu-core"
+package term-rs "Terminal ligera para Wayland" "fontconfig, fonts-dejavu-core, fonts-noto-color-emoji"

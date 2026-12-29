@@ -4,8 +4,10 @@ use crate::{
     grid::{self, Letters, Look, PAD, SCHEMES, Screen, WORKING},
     history::History,
     keys,
+    layout::{self, Edge, LEAST, Layout, Way, beside, share_at},
+    saved::Saved,
     session::{Asked, Launch, Session, literal, term_config},
-    settings::{Config, Outcome, SIZES, Settings},
+    settings::{APP, Config, Outcome, SIZES, Settings},
 };
 use alacritty_terminal::{
     event::WindowSize,
@@ -17,7 +19,7 @@ use alacritty_terminal::{
 };
 use anyhow::Result;
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -48,6 +50,8 @@ const BRANCH: Icon = &[
 ];
 const PLUS: Icon = &[&[(0.5, 0.1), (0.5, 0.9)], &[(0.1, 0.5), (0.9, 0.5)]];
 const PANEL: Icon = &[&[(0.02, 0.1), (0.98, 0.1), (0.98, 0.9), (0.02, 0.9), (0.02, 0.1)], &[(0.36, 0.1), (0.36, 0.9)]];
+const SPLIT: Icon = &[&[(0.02, 0.1), (0.98, 0.1), (0.98, 0.9), (0.02, 0.9), (0.02, 0.1)], &[(0.5, 0.1), (0.5, 0.9)]];
+const SPLIT_DOWN: Icon = &[&[(0.02, 0.1), (0.98, 0.1), (0.98, 0.9), (0.02, 0.9), (0.02, 0.1)], &[(0.02, 0.5), (0.98, 0.5)]];
 const CLOCK: Icon = &[
     &[
         (0.5, 0.04), (0.73, 0.1), (0.9, 0.27), (0.96, 0.5), (0.9, 0.73), (0.73, 0.9), (0.5, 0.96), (0.27, 0.9),
@@ -77,6 +81,10 @@ const AGAIN: Icon = &[
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
     New,
+    /// Partir la que se usa: a la derecha o, con `true`, abajo.
+    Split(bool),
+    Go(Way),
+    Save,
     Close,
     Next,
     Previous,
@@ -123,21 +131,41 @@ pub struct Commands {
     typing: bool,
 }
 
+/// Una de las terminales que se ven.
+pub struct Pane {
+    id: u64,
+    /// Dónde va su texto, en puntos.
+    pub area: Rect,
+    pub screen: Screen,
+}
+
+impl Default for Pane {
+    fn default() -> Self {
+        Self { id: 0, area: Rect::ZERO, screen: Screen::default() }
+    }
+}
+
 pub struct Window {
     pub config: Config,
     /// Los ajustes tal como están guardados.
     pub saved: Config,
     pub sessions: Vec<Session>,
     pub active: usize,
+    /// Las que se ven juntas. Cada terminal está en uno, y en el mismo orden.
+    pub layouts: Vec<Layout>,
+    /// Las que se ven ahora. Nunca está vacío.
+    pub panes: Vec<Pane>,
+    pub places: Saved,
     waker: Arc<OnceLock<Waker>>,
     ctx: Option<egui::Context>,
     next_id: u64,
     pub clipboard: Clipboard,
     letters: Option<Letters>,
-    pub screen: Screen,
-    /// Dónde va el texto, en puntos, y dónde se pintó la última vez.
-    pub area: Rect,
-    painted: (PxRect, u64),
+    /// Donde van los textos, dónde se pintaron la última vez y desde qué
+    /// fotograma hay que volver a pintarlo todo.
+    text: Rect,
+    painted: Vec<PxRect>,
+    pub wiped: u64,
     focused: bool,
     dialog: Option<Dialog>,
     find: Option<Find>,
@@ -150,11 +178,13 @@ pub struct Window {
     /// Botón pulsado que se le está contando al programa, y la última celda.
     told: Option<(u8, (usize, usize))>,
     pointer: Pos2,
-    /// La fila del texto que tiene el puntero.
-    pointed: Option<usize>,
+    /// La terminal y la fila que tienen el puntero.
+    pointed: Option<(u64, usize)>,
+    /// Hay un menú abierto.
+    menu: bool,
     /// Los botones de esa orden, y cuándo se copió la última.
     buttons: Option<Rect>,
-    copied: Option<(u32, Instant)>,
+    copied: Option<(u64, u32, Instant)>,
     /// Lo que falta de rueda para otra línea.
     wheel: f32,
     message: Option<String>,
@@ -171,14 +201,17 @@ impl Window {
             config,
             sessions: vec![first],
             active: 0,
+            layouts: vec![Layout::One(0)],
+            panes: vec![Pane::default()],
+            places: Saved::new(ui_kit::config_path(APP, "guardadas.toml")),
             waker,
             ctx: None,
             next_id: 1,
             clipboard: Clipboard::default(),
             letters: None,
-            screen: Screen::default(),
-            area: Rect::ZERO,
-            painted: ([0; 4], 0),
+            text: Rect::ZERO,
+            painted: vec![],
+            wiped: 0,
             focused: true,
             dialog: None,
             find: None,
@@ -189,6 +222,7 @@ impl Window {
             told: None,
             pointer: Pos2::ZERO,
             pointed: None,
+            menu: false,
             buttons: None,
             copied: None,
             wheel: 0.0,
@@ -201,23 +235,119 @@ impl Window {
         &self.sessions[self.active]
     }
 
-    fn open(&mut self) {
-        let now = self.session();
-        let launch = Launch { dir: Some(now.dir.clone()), command: vec![], history: self.config.history };
-        match Session::start(self.next_id, &launch, now.size, self.waker.clone()) {
+    /// La que se usa.
+    pub fn pane(&self) -> &Pane {
+        let id = self.session().id;
+        self.panes.iter().find(|p| p.id == id).unwrap_or(&self.panes[0])
+    }
+
+    /// La que hay ahí, por su sitio en la lista.
+    fn at(&self, pos: Pos2) -> Option<(usize, &Pane)> {
+        let pane = self.panes.iter().find(|p| p.area.contains(pos))?;
+        Some((self.index(pane.id)?, pane))
+    }
+
+    fn index(&self, id: u64) -> Option<usize> {
+        self.sessions.iter().position(|s| s.id == id)
+    }
+
+    /// El reparto en el que está la que se usa.
+    fn layout(&self) -> usize {
+        let id = self.session().id;
+        self.layouts.iter().position(|l| l.ids().contains(&id)).expect("cada terminal está en uno")
+    }
+
+    /// Abre otra en esa carpeta. Si no puede, lo dice.
+    fn start(&mut self, dir: PathBuf) -> Option<Session> {
+        let launch = Launch { dir: Some(dir), command: vec![], history: self.config.history };
+        match Session::start(self.next_id, &launch, self.session().size, self.waker.clone()) {
             Ok(session) => {
                 self.next_id += 1;
-                self.sessions.insert(self.active + 1, session);
-                self.show(self.active + 1);
+                Some(session)
+            }
+            Err(e) => {
+                self.message = Some(format!("{e:#}"));
+                None
+            }
+        }
+    }
+
+    /// Sola en la ventana, detrás de las que se ven ahora.
+    fn open(&mut self, dir: PathBuf) -> bool {
+        let Some(session) = self.start(dir) else { return false };
+        let layout = self.layout();
+        let last = self.layouts[layout].ids().last().and_then(|id| self.index(*id)).unwrap_or(self.active);
+        self.layouts.insert(layout + 1, Layout::One(session.id));
+        self.sessions.insert(last + 1, session);
+        self.show(last + 1);
+        true
+    }
+
+    fn split(&mut self, down: bool) {
+        let half = layout::half(self.pane().area, down);
+        if half.x < LEAST.x || half.y < LEAST.y {
+            self.message = Some("Aquí no cabe otra terminal".into());
+            return;
+        }
+        let (id, layout) = (self.session().id, self.layout());
+        let Some(session) = self.start(self.session().dir.clone()) else { return };
+        self.layouts[layout].split(id, session.id, down);
+        self.sessions.insert(self.active + 1, session);
+        self.show(self.active + 1);
+    }
+
+    /// Guardar la que se usa o, si ya lo está, dejar de guardarla.
+    fn save(&mut self) {
+        let session = self.session();
+        let (named, name, dir) = (!session.title.is_empty(), session.name(), session.dir.clone());
+        let result = match session.saved {
+            Some(id) => self.places.remove(id).map(|()| None),
+            None => self.places.add(name.clone(), dir).map(Some),
+        };
+        match result {
+            Ok(saved) => {
+                let session = &mut self.sessions[self.active];
+                session.saved = saved;
+                if saved.is_some() {
+                    session.title = name;
+                    if !named {
+                        self.act(Act::Rename);
+                    }
+                }
             }
             Err(e) => self.message = Some(format!("{e:#}")),
         }
     }
 
+    fn open_saved(&mut self, id: u64) {
+        let Some(place) = self.places.all.iter().find(|p| p.id == id).cloned() else { return };
+        self.message = None;
+        if !place.dir.is_dir() {
+            self.message = Some(format!("Ya no está la carpeta {}", short(&place.dir)));
+        } else if self.open(place.dir) {
+            let session = &mut self.sessions[self.active];
+            (session.title, session.saved) = (place.name, Some(id));
+        }
+    }
+
+    fn tell_focus(&self, focused: bool) {
+        let session = self.session();
+        if self.focused && session.mode().contains(TermMode::FOCUS_IN_OUT) {
+            session.send(if focused { b"\x1b[I" } else { b"\x1b[O" }.to_vec());
+        }
+    }
+
     pub fn show(&mut self, index: usize) {
-        self.active = index;
+        if self.active != index {
+            if self.active < self.sessions.len() {
+                self.tell_focus(false);
+            }
+            self.active = index;
+            self.tell_focus(true);
+        }
         self.told = None;
-        self.press.3 = false;
+        // Lo que se pulse ahora no sigue a lo que se pulsó en otra.
+        (self.press.2, self.press.3) = (0, false);
         if let (Some(open), Some(ctx)) = (self.settings.take(), &self.ctx) {
             open.cancel(ctx);
         }
@@ -235,19 +365,25 @@ impl Window {
     }
 
     fn drop_session(&mut self, id: u64) {
-        let Some(index) = self.sessions.iter().position(|s| s.id == id) else { return };
+        let Some(index) = self.index(id) else { return };
         if self.sessions.len() == 1 {
             self.quit = true;
             return;
         }
+        let Some(layout) = self.layouts.iter().position(|l| l.ids().contains(&id)) else { return };
+        let heir = self.layouts[layout].heir(id);
+        if let Some(rest) = self.layouts.remove(layout).without(id) {
+            self.layouts.insert(layout, rest);
+        }
         self.sessions.remove(index);
         self.rename = None;
-        let active = if self.active > index { self.active - 1 } else { self.active };
-        let active = active.min(self.sessions.len() - 1);
         if index == self.active {
-            self.show(active);
-        } else {
-            self.active = active;
+            // Que nadie reciba el aviso de que se deja la que ya no está.
+            self.active = usize::MAX;
+            let next = heir.and_then(|id| self.index(id)).unwrap_or(index.min(self.sessions.len() - 1));
+            self.show(next);
+        } else if self.active > index {
+            self.active -= 1;
         }
         if matches!(self.dialog, Some(Dialog::Close(closing, _)) if closing == id) {
             self.dialog = None;
@@ -258,7 +394,15 @@ impl Window {
         let count = self.sessions.len();
         self.message = None;
         match act {
-            Act::New => self.open(),
+            Act::New => drop(self.open(self.session().dir.clone())),
+            Act::Split(down) => self.split(down),
+            Act::Go(way) => {
+                let places: Vec<_> = self.panes.iter().map(|p| (p.id, p.area)).collect();
+                if let Some(index) = beside(&places, self.session().id, way).and_then(|id| self.index(id)) {
+                    self.show(index);
+                }
+            }
+            Act::Save => self.save(),
             Act::Close => self.ask_close(self.active),
             Act::Next => self.show((self.active + 1) % count),
             Act::Previous => self.show((self.active + count - 1) % count),
@@ -334,18 +478,18 @@ impl Window {
         }
     }
 
-    /// La celda que hay ahí, y en qué mitad.
-    fn cell_at(&self, pos: Pos2) -> ((usize, usize), Side) {
+    /// La celda de esa terminal que hay ahí, y en qué mitad.
+    fn cell_at(&self, pane: &Pane, pos: Pos2) -> ((usize, usize), Side) {
         let Some(letters) = &self.letters else { return ((0, 0), Side::Left) };
         let scale = letters.made.2;
         let cell = |v: f32, size: usize, count: usize| (v * scale / size as f32).clamp(0.0, count.max(1) as f32 - 0.01);
-        let x = cell(pos.x - self.area.min.x - PAD, letters.cell.0, self.screen.size.0);
-        let y = cell(pos.y - self.area.min.y, letters.cell.1, self.screen.size.1);
+        let x = cell(pos.x - pane.area.min.x - PAD, letters.cell.0, pane.screen.size.0);
+        let y = cell(pos.y - pane.area.min.y, letters.cell.1, pane.screen.size.1);
         ((x as usize, y as usize), if x.fract() < 0.5 { Side::Left } else { Side::Right })
     }
 
     fn point_at(&self, pos: Pos2) -> (Point, Side) {
-        let ((column, row), side) = self.cell_at(pos);
+        let ((column, row), side) = self.cell_at(self.pane(), pos);
         let offset = self.session().term.lock().grid().display_offset();
         (viewport_to_point(offset, Point::new(row, Column(column))), side)
     }
@@ -369,8 +513,9 @@ impl Window {
         if !self.press.3 {
             return;
         }
-        let bottom = self.area.min.y + self.letters.as_ref().map_or(0.0, |l| (l.cell.1 * self.screen.size.1) as f32 / l.made.2);
-        let step = if self.pointer.y < self.area.min.y { 1 } else { -((self.pointer.y > bottom) as i32) };
+        let Pane { area, screen, .. } = self.pane();
+        let bottom = area.min.y + self.letters.as_ref().map_or(0.0, |l| (l.cell.1 * screen.size.1) as f32 / l.made.2);
+        let step = if self.pointer.y < area.min.y { 1 } else { -((self.pointer.y > bottom) as i32) };
         if step != 0 {
             self.session().term.lock().scroll_display(Scroll::Delta(step));
             ctx.request_repaint_after(Duration::from_millis(30));
@@ -381,26 +526,30 @@ impl Window {
         }
     }
 
-    fn tell_mouse(&self, button: u8, pressed: bool, m: Modifiers, mode: TermMode) {
-        if let Some(bytes) = keys::mouse(button, pressed, self.cell_at(self.pointer).0, m, mode) {
-            self.session().send(bytes);
+    fn tell_mouse(&self, (index, pane): (usize, &Pane), button: u8, pressed: bool, m: Modifiers, mode: TermMode) {
+        if let Some(bytes) = keys::mouse(button, pressed, self.cell_at(pane, self.pointer).0, m, mode) {
+            self.sessions[index].send(bytes);
         }
     }
 
     fn button(&mut self, button: PointerButton, pressed: bool, m: Modifiers) {
-        let inside = self.area.contains(self.pointer) && self.dialog.is_none() && self.settings.is_none();
-        let mode = self.session().mode();
+        let free = self.dialog.is_none() && self.settings.is_none() && !self.menu;
         if !pressed {
             if let Some((code, _)) = self.told.take() {
-                self.tell_mouse(code, false, m, mode);
+                self.tell_mouse((self.active, self.pane()), code, false, m, self.session().mode());
             }
             self.press.3 &= button != PointerButton::Primary;
             return;
         }
-        if !inside || self.buttons.is_some_and(|b| b.contains(self.pointer)) {
+        let Some((index, _)) = self.at(self.pointer).filter(|_| free) else { return };
+        if self.buttons.is_some_and(|b| b.contains(self.pointer)) {
             return;
         }
         self.commands.typing = false;
+        if index != self.active {
+            self.show(index);
+        }
+        let mode = self.session().mode();
         // Con Mayús, el ratón es de la terminal aunque el programa lo use.
         if mode.intersects(TermMode::MOUSE_MODE) && !m.shift {
             let code = match button {
@@ -409,8 +558,8 @@ impl Window {
                 PointerButton::Secondary => 2,
                 _ => return,
             };
-            self.tell_mouse(code, true, m, mode);
-            self.told = Some((code, self.cell_at(self.pointer).0));
+            self.tell_mouse((self.active, self.pane()), code, true, m, mode);
+            self.told = Some((code, self.cell_at(self.pane(), self.pointer).0));
             return;
         }
         match button {
@@ -423,13 +572,13 @@ impl Window {
     fn moved(&mut self, pos: Pos2, m: Modifiers) {
         self.pointer = pos;
         let mode = self.session().mode();
-        let cell = self.cell_at(pos).0;
+        let cell = self.cell_at(self.pane(), pos).0;
         match &mut self.told {
             Some((_, last)) if *last == cell => {}
             Some((code, last)) if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) => {
                 *last = cell;
                 let code = *code + 32;
-                self.tell_mouse(code, true, m, mode);
+                self.tell_mouse((self.active, self.pane()), code, true, m, mode);
             }
             _ => {}
         }
@@ -448,28 +597,32 @@ impl Window {
         if lines == 0 {
             return;
         }
-        let mode = self.session().mode();
+        // La que tiene el puntero, aunque no sea la que se usa.
+        let Some(over) = self.at(self.pointer) else { return };
+        let session = &self.sessions[over.0];
+        let mode = session.mode();
         if mode.intersects(TermMode::MOUSE_MODE) && !m.shift {
             for _ in 0..lines {
-                self.tell_mouse(if up { 64 } else { 65 }, true, m, mode);
+                self.tell_mouse(over, if up { 64 } else { 65 }, true, m, mode);
             }
         } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) && !m.shift {
             // `less` y los demás a pantalla completa no tienen líneas de antes.
             let arrow = keys::key(if up { Key::ArrowUp } else { Key::ArrowDown }, Modifiers::NONE, mode);
-            self.session().send(arrow.unwrap_or_default().repeat(lines));
+            session.send(arrow.unwrap_or_default().repeat(lines));
         } else {
             let lines = if up { lines as i32 } else { -(lines as i32) };
-            self.session().term.lock().scroll_display(Scroll::Delta(lines));
+            session.term.lock().scroll_display(Scroll::Delta(lines));
         }
     }
 
     /// Lo que se escribe es para el programa y no para un campo de la ventana.
     fn ours(&self) -> bool {
-        self.find.is_none() && self.rename.is_none() && !self.commands.typing
+        self.find.is_none() && self.rename.is_none() && !self.commands.typing && !self.menu
     }
 
     fn events(&mut self, ui: &egui::Ui) {
         let events = ui.input(|i| i.events.clone());
+        self.menu = egui::Popup::is_any_open(ui.ctx());
         for event in events {
             // Lo que se escribe es del texto, salvo que haya algo delante.
             let ours = self.dialog.is_none() && self.settings.is_none() && self.ours();
@@ -478,6 +631,8 @@ impl Window {
                     if self.dialog.is_none()
                         && self.settings.is_none()
                         && let Some(act) = shortcut(key, modifiers, self.config.ctrl_v && ours)
+                        // Sin otra al lado, esas flechas son del programa.
+                        && !(matches!(act, Act::Go(_)) && self.panes.len() == 1)
                     {
                         // Dejar pulsado no abre ni cierra terminales sin parar.
                         if !repeat || matches!(act, Act::Zoom(_) | Act::Scroll(_) | Act::Next | Act::Previous) {
@@ -494,16 +649,14 @@ impl Window {
                     self.button(button, pressed, modifiers);
                 }
                 Event::MouseWheel { unit, delta, modifiers, .. }
-                    if self.area.contains(self.pointer) && self.dialog.is_none() && self.settings.is_none() =>
+                    if self.text.contains(self.pointer) && self.dialog.is_none() && self.settings.is_none() && !self.menu =>
                 {
                     self.roll(unit, delta.y, modifiers | ui.input(|i| i.modifiers));
                 }
                 Event::WindowFocused(focused) => {
+                    self.focused = true;
+                    self.tell_focus(focused);
                     self.focused = focused;
-                    let session = self.session();
-                    if session.mode().contains(TermMode::FOCUS_IN_OUT) {
-                        session.send(if focused { b"\x1b[I" } else { b"\x1b[O" }.to_vec());
-                    }
                 }
                 _ => {}
             }
@@ -516,6 +669,8 @@ impl Window {
         let button = Rect::from_min_max(pos2(area.min.x + 8.0, area.max.y - 48.0), area.max - vec2(8.0, 8.0));
         let inner = Rect::from_min_max(area.min + vec2(8.0, 8.0), pos2(area.max.x - 4.0, button.min.y - 8.0));
         let (mut show, mut close, mut rename, mut edit) = (None, None, None, None);
+        let (mut menu, mut open, mut forget) = (None, None, None);
+        let seen = self.layouts[self.layout()].ids();
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
         egui::ScrollArea::vertical().id_salt("terminales").auto_shrink([false, false]).show(&mut child, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -524,14 +679,23 @@ impl Window {
                 let cross = Rect::from_center_size(r.right_center() - vec2(20.0, 0.0), vec2(28.0, 28.0));
                 let on = i == self.active;
                 let over = response.contains_pointer();
-                if on || over {
+                let together = self.layouts.iter().map(Layout::ids).find(|l| l.contains(&session.id)).filter(|l| l.len() > 1);
+                if on || over || (together.is_some() && seen.contains(&session.id)) {
                     ui.painter().rect_filled(r, 10.0, if on { p.card } else { p.card.gamma_multiply(0.5) });
                 }
+                // Una raya une las que se ven juntas.
+                if let Some(ids) = together {
+                    let top = if ids.first() == Some(&session.id) { r.min.y + 12.0 } else { r.min.y - 2.0 };
+                    let bottom = if ids.last() == Some(&session.id) { r.max.y - 12.0 } else { r.max.y };
+                    let color = if seen.contains(&session.id) { p.accent } else { p.border };
+                    ui.painter().vline(r.min.x + 4.0, top..=bottom, Stroke::new(2.0, color));
+                }
+                let idle = if session.saved.is_some() { icons::PIN } else { PROMPT };
                 let (icon, tint, detail) = match (&session.running, session.news) {
                     (Some((name, since)), _) => (BUSY, WORKING, format!("{name} · {}", spoken(since.elapsed()))),
                     (None, true) => (CHECK, p.highlight, "ha terminado".into()),
-                    (None, false) if !session.title.is_empty() => (PROMPT, p.muted, short(&session.dir)),
-                    (None, false) => (PROMPT, p.muted, parent(&session.dir)),
+                    (None, false) if !session.title.is_empty() => (idle, p.muted, short(&session.dir)),
+                    (None, false) => (idle, p.muted, parent(&session.dir)),
                 };
                 icons::paint(ui.painter(), Rect::from_center_size(r.left_center() + vec2(20.0, 0.0), vec2(14.0, 14.0)), icon, tint);
                 let width = cross.min.x - r.min.x - 42.0;
@@ -562,14 +726,80 @@ impl Window {
                 if response.clicked() {
                     show = Some(i);
                 }
+                response.context_menu(|ui| {
+                    ui.set_min_width(260.0);
+                    ui.spacing_mut().button_padding = vec2(12.0, 7.0);
+                    let save = if session.saved.is_some() { "Dejar de guardarla" } else { "Guardarla" };
+                    for (text, keys, act) in [
+                        ("Cambiar el nombre", "Ctrl+Mayús+R", Act::Rename),
+                        (save, "Ctrl+Mayús+S", Act::Save),
+                        ("Partir a la derecha", "Ctrl+Mayús+D", Act::Split(false)),
+                        ("Partir abajo", "Ctrl+Mayús+E", Act::Split(true)),
+                        ("Cerrar", "Ctrl+Mayús+W", Act::Close),
+                    ] {
+                        if ui.add(egui::Button::new(text).shortcut_text(keys).wrap_mode(egui::TextWrapMode::Extend)).clicked() {
+                            menu = Some((i, act));
+                            ui.close();
+                        }
+                    }
+                });
                 if response.on_hover_text("Doble clic para cambiarle el nombre").double_clicked() {
                     edit = Some((session.id, session.name(), true));
                 }
             }
+            // Las guardadas que no están abiertas.
+            let closed = self.places.all.iter().filter(|p| !self.sessions.iter().any(|s| s.saved == Some(p.id)));
+            for (n, place) in closed.enumerate() {
+                if n == 0 {
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(egui::RichText::new("Guardadas").size(12.0).color(p.muted));
+                    });
+                }
+                let (r, response) = ui.allocate_exact_size(vec2(ui.available_width() - 4.0, 50.0), Sense::click());
+                let bin = Rect::from_center_size(r.right_center() - vec2(20.0, 0.0), vec2(28.0, 28.0));
+                icons::paint(ui.painter(), Rect::from_center_size(r.left_center() + vec2(20.0, 0.0), vec2(14.0, 14.0)), icons::PIN, p.muted);
+                if response.contains_pointer() {
+                    ui.painter().rect_filled(r, 10.0, p.card.gamma_multiply(0.5));
+                    let x = ui.interact(bin, Id::unique(("olvidar", place.id)), Sense::click());
+                    if x.hovered() {
+                        ui.painter().rect_filled(bin, 7.0, p.hover);
+                    }
+                    icons::paint(ui.painter(), bin.shrink(7.5), icons::TRASH, p.muted);
+                    if x.on_hover_text("Quitar de guardadas").clicked() {
+                        forget = Some(place.id);
+                        continue;
+                    }
+                }
+                let width = bin.min.x - r.min.x - 42.0;
+                line(ui, r.min + vec2(38.0, 8.0), width, &place.name, 14.0, p.muted);
+                line(ui, r.min + vec2(38.0, 27.0), width, &short(&place.dir), 12.0, p.muted);
+                if response.on_hover_text(format!("Abrir en {}", short(&place.dir))).clicked() {
+                    open = Some(place.id);
+                }
+            }
         });
         if let Some((i, name)) = rename {
-            self.sessions[i].title = name.trim().chars().take(60).collect();
+            let session = &mut self.sessions[i];
+            session.title = name.trim().chars().take(60).collect();
             self.rename = None;
+            if let Some(id) = session.saved
+                && self.places.all.iter().any(|p| p.id == id && p.name != session.name())
+                && let Err(e) = self.places.rename(id, session.name())
+            {
+                self.message = Some(format!("{e:#}"));
+            }
+        }
+        if let Some((i, act)) = menu {
+            self.show(i);
+            self.act(act);
+        }
+        if let Some(id) = open {
+            self.open_saved(id);
+        }
+        if let Some(Err(e)) = forget.map(|id| self.places.remove(id)) {
+            self.message = Some(format!("{e:#}"));
         }
         if edit.is_some() {
             self.rename = edit;
@@ -630,6 +860,18 @@ impl Window {
         if !self.config.list && button(ui, Some(PLUS), "Terminal nueva (Ctrl+Mayús+T)", false) {
             self.act(Act::New);
         }
+        // En una ventana estrecha manda la carpeta.
+        if area.width() >= 620.0 {
+            if button(ui, Some(SPLIT_DOWN), "Partir abajo (Ctrl+Mayús+E)", false) {
+                self.act(Act::Split(true));
+            }
+            if button(ui, Some(SPLIT), "Partir a la derecha (Ctrl+Mayús+D)", false) {
+                self.act(Act::Split(false));
+            }
+            if button(ui, Some(icons::PIN), "Guardar esta terminal (Ctrl+Mayús+S)", self.session().saved.is_some()) {
+                self.act(Act::Save);
+            }
+        }
         let session = self.session();
         let room = right - area.min.x - 48.0;
         let icon = |x: f32, size: f32| Rect::from_center_size(pos2(x, middle), vec2(size, size));
@@ -684,28 +926,71 @@ impl Window {
         }
     }
 
+    /// Pone cada terminal en su sitio, con la raya que las separa: se arrastra
+    /// para dar más a una, y con doble clic quedan iguales.
+    fn arrange(&mut self, ui: &mut egui::Ui) {
+        let p = palette();
+        let layout = self.layout();
+        let mut out: (Vec<(u64, Rect)>, Vec<Edge>) = Default::default();
+        self.layouts[layout].places(self.text, &mut out);
+        for (n, edge) in out.1.iter().enumerate() {
+            let response = ui.interact(edge.rect, Id::unique(("raya", n)), Sense::click_and_drag());
+            let cursor = if edge.down { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal };
+            let response = response.on_hover_and_drag_cursor(cursor);
+            let share = match response.interact_pointer_pos() {
+                _ if response.double_clicked() => Some(0.5),
+                Some(at) if response.dragged() => Some(share_at(edge, at)),
+                _ => None,
+            };
+            if let (Some(share), Some(now)) = (share, self.layouts[layout].share_mut(n)) {
+                *now = share;
+                ui.ctx().request_repaint();
+            }
+            let color = if response.hovered() || response.dragged() { p.accent } else { p.border };
+            let (middle, stroke) = (edge.rect.center(), Stroke::new(1.0, color));
+            if edge.down {
+                ui.painter().hline(edge.rect.x_range(), middle.y.floor() + 0.5, stroke);
+            } else {
+                ui.painter().vline(middle.x.floor() + 0.5, edge.rect.y_range(), stroke);
+            }
+        }
+        self.panes.truncate(out.0.len());
+        self.panes.resize_with(out.0.len(), Pane::default);
+        for (pane, (id, area)) in self.panes.iter_mut().zip(out.0) {
+            (pane.id, pane.area) = (id, area);
+        }
+        if self.panes.len() > 1 {
+            // En el hueco de encima: no tapa ninguna línea.
+            let area = self.pane().area;
+            let mark = Rect::from_min_max(pos2(area.min.x, area.min.y - 4.0), pos2(area.max.x, area.min.y - 2.0));
+            ui.painter().rect_filled(mark, 0.0, p.accent);
+        }
+    }
+
     /// Al pasar por una orden, copiarla o volver a ponerla en la línea. Van
     /// junto al tiempo, donde no hay texto.
     fn order_buttons(&mut self, ui: &mut egui::Ui, over: bool) {
         let buttons = self.buttons.take();
         // Los botones están encima del texto y también cuentan.
         let over = over || ui.input(|i| i.pointer.hover_pos()).is_some_and(|at| buttons.is_some_and(|b| b.contains(at)));
-        let pointed = (over && self.dialog.is_none() && !self.press.3).then(|| self.cell_at(self.pointer).0.1);
+        let over = self.at(self.pointer).filter(|_| over && self.dialog.is_none() && !self.press.3 && !self.menu);
+        let pointed = over.map(|(_, pane)| (pane.id, self.cell_at(pane, self.pointer).0.1));
         if pointed != self.pointed {
             self.pointed = pointed;
             // Al pasar por encima, el tiempo puede ocupar otro sitio.
             ui.ctx().request_repaint();
         }
-        let (Some(row), Some(letters)) = (pointed, &self.letters) else { return };
-        let Some(mark) = self.screen.marks.iter().find(|m| m.rows.contains(&row)) else { return };
+        let (Some((id, row)), Some((index, pane)), Some(letters)) = (pointed, self.at(self.pointer), &self.letters) else { return };
+        let session = &self.sessions[index];
+        let Some(mark) = pane.screen.marks.iter().find(|m| m.rows.contains(&row)) else { return };
         let (number, Some((row, column))) = (mark.number, mark.room) else { return };
         let p = palette();
         let cell = vec2(letters.cell.0 as f32, letters.cell.1 as f32) / letters.made.2;
         let size = vec2(cell.x * 3.5, cell.y);
-        let end = self.area.min + vec2(PAD + (column as f32 - 1.0) * cell.x, row as f32 * cell.y);
+        let end = pane.area.min + vec2(PAD + (column as f32 - 1.0) * cell.x, row as f32 * cell.y);
         // Con algo en marcha, lo que se pegue sería para ese programa.
-        let idle = self.session().running.is_none();
-        let copied = self.copied.filter(|(n, at)| *n == number && at.elapsed().as_millis() < 1200);
+        let idle = session.running.is_none();
+        let copied = self.copied.filter(|(from, n, at)| (*from, *n) == (id, number) && at.elapsed().as_millis() < 1200);
         let (mut text, mut x) = (None, end.x);
         let buttons = [(AGAIN, "Ponerla otra vez en la línea, sin ejecutarla", idle), (COPY, "Copiar la orden", true)];
         for (icon, what, _) in buttons.into_iter().filter(|b| b.2) {
@@ -720,17 +1005,22 @@ impl Window {
             let side = (cell.y * 0.7).min(14.0);
             icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(side, side)), icon, color);
             if response.on_hover_text(what).clicked() {
-                text = self.session().order_text(number).map(|t| (t, what.starts_with("Copiar")));
+                text = session.order_text(number).map(|t| (t, what.starts_with("Copiar")));
             }
         }
         self.buttons = Some(Rect::from_min_max(pos2(x, end.y), pos2(end.x, end.y + size.y)));
         match text {
             Some((text, true)) => {
-                self.copied = Some((number, Instant::now()));
+                self.copied = Some((id, number, Instant::now()));
                 ui.ctx().request_repaint_after(Duration::from_millis(1250));
                 self.copy(text);
             }
-            Some((text, false)) => self.paste(text),
+            Some((text, false)) => {
+                if index != self.active {
+                    self.show(index);
+                }
+                self.paste(text);
+            }
             None => {}
         }
     }
@@ -908,66 +1198,76 @@ impl Window {
 impl App for Window {
     fn repaint(&mut self, _: usize, canvas: &mut Canvas, scale: f32, Frames { kept, shown, now }: Frames) -> Option<Vec<PxRect>> {
         let px = |v: f32, max: usize| ((v * scale).round() as i32).clamp(0, max as i32);
-        let area = [
-            px(self.area.min.x, canvas.width),
-            px(self.area.min.y, canvas.height),
-            px(self.area.max.x, canvas.width),
-            px(self.area.max.y, canvas.height),
-        ];
-        let mut ready = false;
-        if self.settings.is_none() && area[2] - area[0] > 40 && area[3] - area[1] > 20 {
+        let (width, height) = (canvas.width, canvas.height);
+        let pixels = |r: Rect| [px(r.min.x, width), px(r.min.y, height), px(r.max.x, width), px(r.max.y, height)];
+        let areas: Vec<_> = self.panes.iter().map(|p| pixels(p.area)).collect();
+        let mut ready = vec![false; areas.len()];
+        if self.settings.is_none() {
             let made = (self.config.font.clone(), self.config.size, scale);
             if self.letters.as_ref().is_none_or(|l| l.made != made) {
                 self.letters = Some(Letters::new(&made.0, made.1, made.2));
-                self.screen.restart(now);
+                self.wiped = now;
             }
-            let letters = self.letters.as_mut().expect("recién hechas");
-            if self.painted.0 != area {
-                self.painted.0 = area;
-                self.screen.restart(now);
+            if self.painted != areas {
+                self.painted.clone_from(&areas);
+                self.wiped = now;
             }
-            let (cw, ch) = letters.cell;
+            let (cw, ch) = self.letters.as_ref().expect("recién hechas").cell;
             let pad = (PAD * scale).round() as usize;
-            let room = ((area[2] - area[0]) as usize, (area[3] - area[1]) as usize);
-            self.screen.size = ((room.0.saturating_sub(2 * pad) / cw).max(2), (room.1 / ch).max(1));
-            let size = WindowSize {
-                num_lines: self.screen.size.1 as u16,
-                num_cols: self.screen.size.0 as u16,
-                cell_width: cw as u16,
-                cell_height: ch as u16,
-            };
-            let session = &mut self.sessions[self.active];
-            let differs = |a: &WindowSize| (a.num_lines, a.num_cols, a.cell_width, a.cell_height);
-            if differs(&session.size) != differs(&size) {
-                session.resize(size);
+            let active = self.session().id;
+            for ((pane, area), ready) in self.panes.iter_mut().zip(&areas).zip(&mut ready) {
+                if self.wiped == now {
+                    pane.screen.restart(now);
+                }
+                let room = ((area[2] - area[0]).max(0) as usize, (area[3] - area[1]).max(0) as usize);
+                // Donde no cabe ni una fila no se pinta.
+                *ready = room.1 >= ch.max(20) && room.0 >= 2 * pad + 2 * cw;
+                let Some(session) = self.sessions.iter_mut().find(|s| s.id == pane.id).filter(|_| *ready) else { continue };
+                pane.screen.size = ((room.0 - 2 * pad) / cw, room.1 / ch);
+                let size = WindowSize {
+                    num_lines: pane.screen.size.1 as u16,
+                    num_cols: pane.screen.size.0 as u16,
+                    cell_width: cw as u16,
+                    cell_height: ch as u16,
+                };
+                let differs = |a: &WindowSize| (a.num_lines, a.num_cols, a.cell_width, a.cell_height);
+                if differs(&session.size) != differs(&size) {
+                    session.resize(size);
+                }
+                session.take_fresh();
+                let used = pane.id == active;
+                // En este orden: así los coge también quien lee del programa.
+                let term = session.term.lock();
+                let orders = session.orders();
+                let look = Look {
+                    scheme: &SCHEMES[self.config.scheme].1,
+                    focused: used && self.focused && self.dialog.is_none() && self.rename.is_none() && !self.commands.typing,
+                    search: self.find.as_mut().filter(|_| used).and_then(|f| f.regex.as_mut()),
+                    orders: &orders,
+                    pointed: self.pointed.filter(|p| p.0 == pane.id).map(|p| p.1),
+                };
+                pane.screen.collect(&term, look, now);
             }
-            session.take_fresh();
-            // En este orden: así los coge también quien lee del programa.
-            let term = session.term.lock();
-            let orders = session.orders();
-            let look = Look {
-                scheme: &SCHEMES[self.config.scheme].1,
-                focused: self.focused && self.dialog.is_none() && self.rename.is_none() && !self.commands.typing,
-                search: self.find.as_mut().and_then(|f| f.regex.as_mut()),
-                orders: &orders,
-                pointed: self.pointed,
-            };
-            self.screen.collect(&term, look, now);
-            drop((orders, term));
-            // Donde no cabe ni una fila no se pinta.
-            ready = room.1 >= ch && room.0 >= 2 * pad + 2 * cw;
         }
-        if shown > 0 && !(ready && self.screen.newer(shown)) {
+        let shows = || self.panes.iter().zip(&areas).zip(&ready).filter(|(_, ready)| **ready).map(|(pane, _)| pane);
+        if shown > 0 && self.wiped <= shown && !shows().any(|(pane, _)| pane.screen.newer(shown)) {
             return Some(vec![]);
         }
-        if kept == 0 {
-            canvas.pixels.fill(palette().bg);
+        // Lo que queda entre unas y otras también.
+        let whole = if kept == 0 { [0, 0, width as i32, height as i32] } else { pixels(self.text) };
+        let wiped = kept == 0 || self.wiped > kept;
+        if wiped {
+            for y in whole[1]..whole[3] {
+                canvas.pixels[y as usize * width..][whole[0] as usize..whole[2] as usize].fill(palette().bg);
+            }
         }
         let mut parts = vec![];
-        if ready && let Some(letters) = &mut self.letters {
-            parts = self.screen.paint(canvas, area, letters, kept);
+        if let Some(letters) = &mut self.letters {
+            for (pane, area) in self.panes.iter().zip(&areas).zip(&ready).filter(|(_, ready)| **ready).map(|(pane, _)| pane) {
+                parts.extend(pane.screen.paint(canvas, *area, letters, kept));
+            }
         }
-        Some(if kept == 0 { vec![[0, 0, canvas.width as i32, canvas.height as i32]] } else { parts })
+        Some(if wiped { vec![whole] } else { parts })
     }
 
     fn ui(&mut self, _: usize, ui: &mut egui::Ui) {
@@ -981,6 +1281,12 @@ impl App for Window {
             self.paste(String::from_utf8_lossy(&text).into_owned());
         }
         self.answer();
+        if self.places.refresh() {
+            // Otra ventana puede haberla quitado.
+            for session in &mut self.sessions {
+                session.saved = session.saved.filter(|id| self.places.all.iter().any(|p| p.id == *id));
+            }
+        }
         self.events(ui);
         for id in self.sessions.iter().filter(|s| s.ended()).map(|s| s.id).collect::<Vec<_>>() {
             self.drop_session(id);
@@ -988,10 +1294,11 @@ impl App for Window {
         if self.quit {
             return;
         }
+        let seen = self.layouts[self.layout()].ids();
         let mut again: Option<Duration> = None;
-        for (i, session) in self.sessions.iter_mut().enumerate() {
+        for session in &mut self.sessions {
             session.take_fresh();
-            if let Some(wait) = session.look(i == self.active) {
+            if let Some(wait) = session.look(seen.contains(&session.id)) {
                 again = Some(again.map_or(wait, |a| a.min(wait)));
             }
         }
@@ -1011,8 +1318,8 @@ impl App for Window {
         let rest = Rect::from_min_max(pos2(whole.min.x + list, whole.min.y), whole.max);
         let bar = Rect::from_min_size(rest.min, vec2(rest.width(), BAR));
         let find = if self.find.is_some() && self.settings.is_none() { BAR } else { 0.0 };
-        self.area = Rect::from_min_max(pos2(rest.min.x, bar.max.y + find + 6.0), whole.max - vec2(commands, 6.0));
-        let text = ui.interact(self.area, Id::unique("texto"), Sense::click_and_drag());
+        self.text = Rect::from_min_max(pos2(rest.min.x, bar.max.y + find + 6.0), whole.max - vec2(commands, 6.0));
+        let text = ui.interact(self.text, Id::unique("texto"), Sense::click_and_drag());
         if self.settings.is_none() && self.ours() {
             // Tabulador y flechas son del programa, no para pasar entre botones.
             text.request_focus();
@@ -1030,12 +1337,14 @@ impl App for Window {
             self.commands_panel(ui, Rect::from_min_max(pos2(whole.max.x - commands, bar.max.y), whole.max));
         }
         if self.settings.is_some() {
-            self.show_settings(ui, self.area);
+            self.show_settings(ui, self.text);
         } else {
+            self.arrange(ui);
             self.drag_select(ui.ctx());
             self.order_buttons(ui, text.contains_pointer());
-            let program = self.session().mode().intersects(TermMode::MOUSE_MODE) && !ui.input(|i| i.modifiers.shift);
-            if text.contains_pointer() && self.dialog.is_none() && !program {
+            let over = self.at(self.pointer).map_or(self.active, |(i, _)| i);
+            let program = self.sessions[over].mode().intersects(TermMode::MOUSE_MODE) && !ui.input(|i| i.modifiers.shift);
+            if text.contains_pointer() && self.at(self.pointer).is_some() && self.dialog.is_none() && !program {
                 ui.ctx().set_cursor_icon(CursorIcon::Text);
             }
         }
@@ -1078,6 +1387,13 @@ fn shortcut(key: Key, m: Modifiers, ctrl_v: bool) -> Option<Act> {
     }
     Some(match (m.ctrl, m.shift, key) {
         (true, true, Key::T) => Act::New,
+        (true, true, Key::D) => Act::Split(false),
+        (true, true, Key::E) => Act::Split(true),
+        (true, true, Key::S) => Act::Save,
+        (true, true, Key::ArrowLeft) => Act::Go(Way::Left),
+        (true, true, Key::ArrowRight) => Act::Go(Way::Right),
+        (true, true, Key::ArrowUp) => Act::Go(Way::Up),
+        (true, true, Key::ArrowDown) => Act::Go(Way::Down),
         (true, true, Key::W) => Act::Close,
         (true, true, Key::L) => Act::List,
         (true, true, Key::H) => Act::Commands,

@@ -14,6 +14,8 @@ rustix = { workspace = true, features = ["termios"] }
 # Interpretar lo que mandan vim, htop o ssh: el motor de Alacritty.
 alacritty_terminal = "0.26"
 ab_glyph = "0.2"
+# Los emojis en color son imágenes dentro de su letra.
+png = "0.18"
 
 [dev-dependencies]
 image.workspace = true

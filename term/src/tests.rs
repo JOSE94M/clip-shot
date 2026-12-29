@@ -1,6 +1,6 @@
 //! La ventana entera sin escritorio, con programas de verdad dentro.
 
-use crate::{history::History, session::Launch, settings::Config, window::Window};
+use crate::{history::History, layout::Layout, saved::Saved, session::Launch, settings::Config, window::Window};
 use alacritty_terminal::{grid::Dimensions, index::Line, term::TermMode};
 use std::time::{Duration, Instant};
 use ui_kit::{
@@ -30,6 +30,7 @@ impl Bench {
         let mut app = Window::new(Config::default(), launch).unwrap();
         // El de verdad no: las pruebas no miran lo que ha escrito nadie.
         app.commands.history = History::new("/nada".into());
+        app.places = Saved::new("/nada/guardadas.toml".into());
         let ctx = egui::Context::default();
         ui_kit::dark_theme(&ctx);
         let mut bench = Self { app, ctx, pixels: vec![Color32::TRANSPARENT; SIZE[0] * SIZE[1]], frame: 0, kept: vec![] };
@@ -91,7 +92,7 @@ impl Bench {
 
     /// El centro de una celda, por columna y fila.
     fn cell(&self, column: f32, row: f32) -> Pos2 {
-        let (size, area) = (self.app.sessions[self.app.active].size, self.app.area);
+        let (size, area) = (self.app.sessions[self.app.active].size, self.app.pane().area);
         area.min + vec2(10.0 + (column + 0.3) * size.cell_width as f32, (row + 0.5) * size.cell_height as f32)
     }
 
@@ -140,9 +141,9 @@ fn lo_repintado_por_partes_es_igual_que_todo_de_nuevo() {
     b.step(vec![]);
     let by_parts = b.pixels.clone();
     b.pixels.fill(Color32::TRANSPARENT);
-    b.app.screen.restart(b.frame + 1);
+    b.app.wiped = b.frame + 1;
     b.step(vec![]);
-    let area = b.app.area;
+    let area = b.app.pane().area;
     for y in area.min.y.round() as usize..area.max.y.round() as usize {
         let row = y * SIZE[0] + area.min.x.round() as usize..y * SIZE[0] + area.max.x.round() as usize;
         assert!(by_parts[row.clone()] == b.pixels[row], "fila {y}");
@@ -381,7 +382,7 @@ impl Bench {
     }
 
     fn row(&self, number: u32) -> (std::ops::RangeInclusive<usize>, Option<(usize, usize)>) {
-        let mark = self.app.screen.marks.iter().find(|m| m.number == number).unwrap();
+        let mark = self.app.pane().screen.marks.iter().find(|m| m.number == number).unwrap();
         (mark.rows.clone(), mark.room)
     }
 }
@@ -408,8 +409,8 @@ fn cada_orden_tiene_su_resultado_y_su_texto() {
     assert!(saved.starts_with("echo uno; echo dos\n(exit 3)\n") && !saved.contains("secreto"), "{saved}");
     // La que está en marcha tiene su marca desde que empieza.
     b.app.sessions[0].send(b"sleep 1.1\r".to_vec());
-    b.wait_for("la marca", |b| b.app.screen.marks.iter().any(|m| m.number == 10 && m.room.is_none()));
-    b.wait_for("el final", |b| b.app.screen.marks.iter().any(|m| m.number == 10 && m.room.is_some()));
+    b.wait_for("la marca", |b| b.app.pane().screen.marks.iter().any(|m| m.number == 10 && m.room.is_none()));
+    b.wait_for("el final", |b| b.app.pane().screen.marks.iter().any(|m| m.number == 10 && m.room.is_some()));
     b.save("ordenes.png");
     std::fs::remove_dir_all(home).unwrap();
 }
@@ -453,9 +454,147 @@ fn un_archivo_no_puede_hacerse_pasar_por_una_orden() {
     std::fs::write(home.join("malo"), fake).unwrap();
     assert_eq!(b.order("cat ~/malo", 1), (0, "cat ~/malo".into()));
     assert!(b.text().contains("borra todo"));
-    assert_eq!(b.app.screen.marks.iter().map(|m| m.number).collect::<Vec<_>>(), [1]);
+    assert_eq!(b.app.pane().screen.marks.iter().map(|m| m.number).collect::<Vec<_>>(), [1]);
     // Ni quien se lance desde aquí hereda con qué hacerlo.
     b.order("env | grep -c PROMPT_COMMAND; bash -c 'echo \"[$PROMPT_COMMAND]\"'", 2);
     assert!(b.text().contains("\n0\n[]"), "{}", b.text());
     std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn partir_la_pantalla_y_usar_cada_parte() {
+    let mut b = Bench::new("echo listo; cat", "listo");
+    let whole = b.app.sessions[0].size;
+    b.key(Key::D, COMMAND);
+    b.key(Key::E, COMMAND);
+    b.step(vec![]);
+    b.step(vec![]);
+    assert_eq!((b.app.sessions.len(), b.app.panes.len(), b.app.active), (3, 3, 2));
+    let size = |b: &Bench, i: usize| (b.app.sessions[i].size.num_cols, b.app.sessions[i].size.num_lines);
+    assert!(size(&b, 0).0 < whole.num_cols / 2 && size(&b, 0).1 == whole.num_lines);
+    assert!(size(&b, 2).0 < whole.num_cols / 2 && size(&b, 2).1 <= whole.num_lines / 2);
+    // El teclado, para la que se elige con las flechas o pinchando.
+    b.key(Key::ArrowLeft, COMMAND);
+    assert_eq!(b.app.active, 0);
+    b.step(vec![Event::Text("izquierda".into())]);
+    b.wait("listo\nizquierda");
+    let at = b.app.panes[1].area.center();
+    b.button(at, PointerButton::Primary, true);
+    b.button(at, PointerButton::Primary, false);
+    assert_eq!(b.app.active, 1);
+    // La rueda es de la que tiene el puntero, y no la elige.
+    b.app.sessions[0].send("\r".repeat(100).into());
+    b.wait_for("líneas", |b| b.app.sessions[0].term.lock().history_size() > 50);
+    let wheel = Event::MouseWheel {
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0.0, 3.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    };
+    let at = b.app.panes[0].area.center();
+    b.step(vec![Event::PointerMoved(at), wheel]);
+    let offset = |b: &Bench, i: usize| b.app.sessions[i].term.lock().grid().display_offset();
+    assert_eq!((offset(&b, 0) > 0, offset(&b, 1), b.app.active), (true, 0, 1));
+    b.save("partida.png");
+    // Arrastrar la raya cambia el tamaño de las dos.
+    let before = (size(&b, 0).0, size(&b, 1).0);
+    let line = pos2(b.app.panes[0].area.max.x + 4.0, 300.0);
+    b.step(vec![Event::PointerMoved(line)]);
+    b.button(line, PointerButton::Primary, true);
+    for x in [40.0, 80.0, 120.0] {
+        b.step(vec![Event::PointerMoved(line + vec2(x, 0.0))]);
+    }
+    b.button(line + vec2(120.0, 0.0), PointerButton::Primary, false);
+    b.step(vec![]);
+    b.step(vec![]);
+    assert!(size(&b, 0).0 > before.0 + 8 && size(&b, 1).0 < before.1 - 8);
+    // Lo pintado por partes es igual que todo de nuevo, rayas incluidas.
+    let by_parts = b.pixels.clone();
+    b.pixels.fill(Color32::TRANSPARENT);
+    b.app.wiped = b.frame + 1;
+    b.step(vec![]);
+    let differ = by_parts.iter().zip(&b.pixels).filter(|(a, b)| **b != Color32::TRANSPARENT && a != b).count();
+    assert_eq!(differ, 0);
+    // Una nueva va sola; al cerrar una partida, la otra ocupa su sitio.
+    b.key(Key::ArrowRight, COMMAND);
+    b.key(Key::T, COMMAND);
+    b.step(vec![]);
+    assert_eq!((b.app.layouts.len(), b.app.panes.len(), b.app.active), (2, 1, 3));
+    b.key(Key::PageUp, Modifiers::CTRL | Modifiers::COMMAND);
+    b.step(vec![]);
+    assert_eq!((b.app.panes.len(), b.app.active), (3, 2));
+    let (id, _) = (b.app.sessions[1].id, b.app.sessions[2].send(b"exit\r".to_vec()));
+    b.wait_for("que se cierre", |b| b.app.sessions.len() == 3);
+    b.step(vec![]);
+    assert_eq!((b.app.sessions[b.app.active].id, b.app.panes.len()), (id, 2));
+    assert_eq!(size(&b, 1).1, whole.num_lines);
+    let ids: Vec<_> = b.app.layouts.iter().flat_map(Layout::ids).collect();
+    assert_eq!(ids, b.app.sessions.iter().map(|s| s.id).collect::<Vec<_>>());
+}
+
+#[test]
+fn no_se_parte_lo_que_no_cabe() {
+    let mut b = Bench::new("echo listo; cat", "listo");
+    for _ in 0..12 {
+        b.key(Key::E, COMMAND);
+        b.step(vec![]);
+    }
+    assert_eq!(b.app.sessions.len(), 4);
+    b.key(Key::D, COMMAND);
+    b.step(vec![]);
+    assert_eq!(b.app.sessions.len(), 5);
+}
+
+#[test]
+fn guardar_una_terminal_y_volver_a_abrirla() {
+    let path = std::env::temp_dir().join(format!("term-lista-{}.toml", std::process::id()));
+    let mut b = Bench::new("echo listo; cat", "listo");
+    b.app.places = Saved::new(path.clone());
+    b.key(Key::S, COMMAND);
+    // Al guardarla pide el nombre.
+    b.step(vec![]);
+    b.step(vec![Event::Text("servidor".into())]);
+    b.key(Key::Enter, Modifiers::NONE);
+    b.step(vec![]);
+    assert_eq!(b.app.places.all.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["servidor"]);
+    assert!(!b.text().contains("servidor"));
+    // Otra, y se cierra la guardada: queda en la lista para volver a abrirla.
+    b.key(Key::T, COMMAND);
+    b.app.sessions[0].send(vec![4]);
+    b.wait_for("que se cierre", |b| b.app.sessions.len() == 1);
+    b.step(vec![]);
+    let row = pos2(90.0, 8.0 + 52.0 + 12.0 + 20.0 + 25.0);
+    b.step(vec![Event::PointerMoved(row)]);
+    b.save("guardadas.png");
+    b.button(row, PointerButton::Primary, true);
+    b.button(row, PointerButton::Primary, false);
+    b.step(vec![]);
+    assert_eq!((b.app.sessions.len(), b.app.active), (2, 1));
+    let session = &b.app.sessions[1];
+    assert_eq!((session.name().as_str(), session.dir.as_path()), ("servidor", std::path::Path::new("/")));
+    assert_eq!(session.saved, Some(b.app.places.all[0].id));
+    // Con la tecla se deja de guardar, y sigue abierta con su nombre.
+    b.key(Key::S, COMMAND);
+    b.step(vec![]);
+    assert!(b.app.places.all.is_empty() && b.app.sessions[1].saved.is_none());
+    assert_eq!(b.app.sessions[1].name(), "servidor");
+    // El menú del botón derecho.
+    let first = pos2(90.0, 30.0);
+    b.button(first, PointerButton::Secondary, true);
+    b.button(first, PointerButton::Secondary, false);
+    b.step(vec![]);
+    b.step(vec![Event::Text("nada".into())]);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!b.text().contains("nada"));
+    b.save("menu.png");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn emojis_a_la_vista() {
+    let script = r"printf '🚀 compilado ✅ aviso ⚠️ corazón ❤️ y ❤ \033[1mfuerte 🔥\033[0m \033[41m🐧 en rojo\033[0m\n📁 carpeta 📦 paquete 日本 👍🏽 fin\n'; cat";
+    let mut b = Bench::new(script, "fin");
+    b.step(vec![]);
+    b.save("emojis.png");
 }

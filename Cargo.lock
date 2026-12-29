@@ -2077,6 +2077,7 @@ dependencies = [
  "anyhow",
  "epaint_default_fonts",
  "image",
+ "png",
  "rustix",
  "serde",
  "toml",

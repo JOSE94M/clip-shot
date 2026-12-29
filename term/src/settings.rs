@@ -165,6 +165,9 @@ impl Settings {
 const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+Mayús+T", "Terminal nueva, en la misma carpeta"),
     ("Ctrl+Mayús+W", "Cerrar la terminal"),
+    ("Ctrl+Mayús+D o E", "Partir a la derecha o abajo"),
+    ("Ctrl+Mayús+flechas", "Pasar a la que está al lado"),
+    ("Ctrl+Mayús+S", "Guardarla, con su nombre y su carpeta"),
     ("Ctrl+Tab", "Terminal siguiente; con Mayús, la anterior"),
     ("Ctrl+Mayús+L", "Mostrar u ocultar la lista"),
     ("Ctrl+Mayús+R", "Cambiarle el nombre; también con doble clic en la lista"),

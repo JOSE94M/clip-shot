@@ -5,7 +5,7 @@ use crate::{
     orders::{Orders, label},
     session::Listener,
 };
-use ab_glyph::{Font, FontRef, FontVec, Glyph, GlyphId, OutlinedGlyph, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontRef, FontVec, Glyph, GlyphId, GlyphImageFormat, OutlinedGlyph, PxScale, ScaleFont, point};
 use alacritty_terminal::{
     grid::Dimensions,
     index::{Direction, Line, Point},
@@ -17,7 +17,7 @@ use alacritty_terminal::{
     },
     vte::ansi::{Color, CursorShape, NamedColor, Rgb},
 };
-use std::{collections::HashMap, process::Command};
+use std::{collections::HashMap, path::PathBuf, process::Command};
 use ui_kit::{Canvas, PxRect, egui::Color32, palette};
 
 /// Los dieciséis colores que eligen los programas: normales y vivos.
@@ -59,7 +59,13 @@ struct Shape {
     y: i32,
     width: usize,
     cover: Vec<u8>,
+    /// En lugar de lo anterior, si ya trae sus colores.
+    image: Vec<Color32>,
 }
+
+/// En el estilo de una celda: un emoji en color, que ocupa dos o una.
+const WIDE: u8 = 4;
+const NARROW: u8 = 8;
 
 pub struct Letters {
     /// Con qué se han hecho: letra, tamaño en puntos y escala.
@@ -74,15 +80,73 @@ pub struct Letters {
     others: Vec<FontVec>,
     /// Emojis de un trazo, que van incluidos.
     emoji: FontRef<'static>,
+    /// Dónde está la de los emojis en color, si la hay, y ella misma mientras
+    /// hace falta: ocupa 10 MB.
+    pictures: Option<Option<(PathBuf, u32)>>,
+    open: Option<FontVec>,
     shapes: HashMap<(char, u8), Shape>,
 }
 
-fn load(pattern: &str) -> Option<FontVec> {
+fn locate(pattern: &str) -> Option<(PathBuf, u32)> {
     let out = Command::new("fc-match").args(["-f", "%{file}\n%{index}", "--", pattern]).output().ok()?;
     let text = String::from_utf8(out.stdout).ok()?;
     let (file, index) = text.split_once('\n')?;
     // Los números altos piden una variante, que aquí no se distingue.
-    FontVec::try_from_vec_and_index(std::fs::read(file).ok()?, index.parse::<u32>().ok()? & 0xffff).ok()
+    Some((file.into(), index.parse::<u32>().ok()? & 0xffff))
+}
+
+fn read((file, index): &(PathBuf, u32)) -> Option<FontVec> {
+    FontVec::try_from_vec_and_index(std::fs::read(file).ok()?, *index).ok()
+}
+
+fn load(pattern: &str) -> Option<FontVec> {
+    read(&locate(pattern)?)
+}
+
+/// Los que se dibujan en color: los anchos y los que lo piden con U+FE0F.
+fn pictured(c: char, wide: bool, next: Option<char>) -> u8 {
+    match (c, next) {
+        (_, Some('\u{fe0e}')) => 0,
+        ('\u{2300}'..='\u{2bff}' | '\u{3030}' | '\u{303d}' | '\u{3297}' | '\u{3299}' | '\u{1f000}'..='\u{1faff}', _) if wide => WIDE,
+        ('\u{a9}'.., Some('\u{fe0f}')) => NARROW,
+        _ => 0,
+    }
+}
+
+/// La imagen de un emoji, para que quepa en ese sitio.
+fn picture(font: &FontVec, c: char, room: (usize, usize)) -> Option<Shape> {
+    let image = font.glyph_raster_image2(font.glyph_id(c), u16::MAX)?;
+    if !matches!(image.format, GlyphImageFormat::Png) {
+        return None;
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(image.data));
+    decoder.set_transformations(png::Transformations::ALPHA | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut data = vec![0; reader.output_buffer_size().filter(|size| *size <= 4 << 20)?];
+    let info = reader.next_frame(&mut data).ok()?;
+    let (w, h) = (info.width as usize, info.height as usize);
+    if info.color_type != png::ColorType::Rgba || w == 0 || h == 0 {
+        return None;
+    }
+    let scale = (room.0 as f32 / w as f32).min(room.1 as f32 / h as f32);
+    let fit = |v: usize| ((v as f32 * scale).round() as usize).max(1);
+    let (width, height) = (fit(w), fit(h));
+    // Cada píxel es la media de los que tapa.
+    let mut out = Vec::with_capacity(width * height);
+    for (x, y) in (0..height).flat_map(|y| (0..width).map(move |x| (x, y))) {
+        let (across, down) = (x * w / width..((x + 1) * w).div_ceil(width), y * h / height..((y + 1) * h).div_ceil(height));
+        let count = (across.len() * down.len()) as u32;
+        let mut sum = [0u32; 4];
+        for p in down.flat_map(|y| &data.as_chunks::<4>().0[y * w + across.start..y * w + across.end]) {
+            let a = p[3] as u32;
+            (0..3).for_each(|i| sum[i] += p[i] as u32 * a);
+            sum[3] += a * 255;
+        }
+        let [r, g, b, a] = sum.map(|v| ((v + count * 127) / (count * 255)) as u8);
+        out.push(Color32::from_rgba_premultiplied(r, g, b, a));
+    }
+    let middle = |room: usize, size: usize| (room.saturating_sub(size) / 2) as i32;
+    Some(Shape { x: middle(room.0, width), y: middle(room.1, height), width, cover: vec![], image: out })
 }
 
 fn style(name: &str, kind: u8) -> FontVec {
@@ -114,15 +178,31 @@ impl Letters {
         let emoji = FontRef::try_from_slice(epaint_default_fonts::NOTO_EMOJI_REGULAR).expect("letra incluida");
         let (made, name) = ((family.into(), size, scale), name.into());
         let styles = [Some(normal), None, None, None];
-        Self { made, name, cell, px, base, styles, others: vec![], emoji, shapes: HashMap::new() }
+        Self { made, name, cell, px, base, styles, others: vec![], emoji, pictures: None, open: None, shapes: HashMap::new() }
     }
 
     fn prepare(&mut self, c: char, kind: u8, mark: bool) {
         if c <= ' ' || self.shapes.contains_key(&(c, kind)) {
             return;
         }
+        if kind & (WIDE | NARROW) != 0 {
+            let place = self.pictures.get_or_insert_with(|| locate("emoji"));
+            if self.open.is_none() {
+                self.open = place.as_ref().and_then(read);
+                // La que no se puede leer no se vuelve a intentar.
+                if self.open.is_none() {
+                    *place = None;
+                }
+            }
+            let room = (self.cell.0 * if kind & WIDE != 0 { 2 } else { 1 }, self.cell.1);
+            if let Some(shape) = self.open.as_ref().and_then(|f| picture(f, c, room)) {
+                self.shapes.insert((c, kind), shape);
+                return;
+            }
+        }
+        let style_of = kind & 3;
         let has = |f: &FontVec| f.glyph_id(c) != GlyphId(0);
-        let font = self.styles[kind as usize].get_or_insert_with(|| style(&self.name, kind));
+        let font = self.styles[style_of as usize].get_or_insert_with(|| style(&self.name, style_of));
         let mut outline = draw(font, c, self.px, self.base);
         if outline.is_none() && !has(font) {
             if !self.others.iter().any(has)
@@ -148,7 +228,7 @@ impl Letters {
                     *p = (v.clamp(0.0, 1.0) * 255.0) as u8;
                 }
             });
-            Shape { x: b.min.x as i32, y: b.min.y as i32, width, cover }
+            Shape { x: b.min.x as i32, y: b.min.y as i32, width, cover, image: vec![] }
         });
         self.shapes.insert((c, kind), shape);
     }
@@ -165,7 +245,7 @@ struct Cell {
     c: char,
     /// Un acento suelto que va encima, o `\0`.
     mark: char,
-    /// 1 negrita y 2 cursiva.
+    /// 1 negrita, 2 cursiva, y `WIDE` o `NARROW`.
     style: u8,
     /// 1 subrayado, 2 tachado, 4 cursor en barra, 8 debajo y 16 hueco.
     lines: u8,
@@ -299,11 +379,14 @@ impl Screen {
             if show.selection.is_some_and(|s| s.contains(item.point)) {
                 (fg, bg) = (Color32::WHITE, SELECTED);
             }
+            let next = item.zerowidth().and_then(|z| z.first()).copied();
             let hidden = item.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER | Flags::HIDDEN);
             self.new[at] = Cell {
                 c: if hidden { ' ' } else { item.c },
-                mark: item.zerowidth().and_then(|z| z.first()).copied().unwrap_or('\0'),
-                style: item.flags.contains(Flags::BOLD) as u8 + 2 * item.flags.contains(Flags::ITALIC) as u8,
+                mark: next.filter(|m| !matches!(m, '\u{fe00}'..='\u{fe0f}' | '\u{200d}')).unwrap_or('\0'),
+                style: item.flags.contains(Flags::BOLD) as u8
+                    + 2 * item.flags.contains(Flags::ITALIC) as u8
+                    + pictured(item.c, item.flags.contains(Flags::WIDE_CHAR), next),
                 lines: item.flags.intersects(Flags::ALL_UNDERLINES) as u8 + 2 * item.flags.contains(Flags::STRIKEOUT) as u8,
                 fg,
                 bg,
@@ -421,6 +504,7 @@ impl Screen {
                 letters.prepare(cell.mark, 0, true);
             }
         }
+        letters.open = None;
         let pad = (PAD * letters.made.2).round() as usize;
         let (left, top) = (area[0] as usize + pad, area[1] as usize);
         let letters = &*letters;
@@ -434,7 +518,7 @@ impl Screen {
             .collect();
         let paint = |lines: &mut [(usize, Row)]| {
             for (row, (pixels, cells)) in lines {
-                paint_row(pixels, width, left, cells, letters);
+                paint_row(pixels, (width, edge), left, cells, letters);
                 // Hasta el borde: la última columna no siempre llega.
                 let bar = bar(*row).then_some(p.border);
                 paint_side(pixels, width, area[0] as usize..left, self.side[*row]);
@@ -486,7 +570,8 @@ fn paint_side(pixels: &mut [Color32], width: usize, margin: std::ops::Range<usiz
     }
 }
 
-fn paint_row(pixels: &mut [Color32], width: usize, left: usize, cells: &[Cell], letters: &Letters) {
+/// `width` es lo que mide una fila de píxeles; de `edge` en adelante no es suyo.
+fn paint_row(pixels: &mut [Color32], (width, edge): (usize, usize), left: usize, cells: &[Cell], letters: &Letters) {
     let (cw, ch) = letters.cell;
     for line in pixels.chunks_exact_mut(width) {
         for (out, cell) in line[left..].chunks_exact_mut(cw).zip(cells) {
@@ -498,7 +583,7 @@ fn paint_row(pixels: &mut [Color32], width: usize, left: usize, cells: &[Cell], 
         let x = left + i * cw;
         for (c, style) in [(cell.c, cell.style), (cell.mark, 0)] {
             if let Some(shape) = letters.shapes.get(&(c, style)).filter(|s| s.width > 0) {
-                paint_shape(pixels, width, x, ch, shape, cell.fg);
+                paint_shape(pixels, (width, edge), x, ch, shape, cell.fg);
             }
         }
         if cell.lines == 0 {
@@ -532,10 +617,16 @@ fn paint_row(pixels: &mut [Color32], width: usize, left: usize, cells: &[Cell], 
     }
 }
 
-fn paint_shape(pixels: &mut [Color32], width: usize, x: usize, ch: usize, shape: &Shape, color: Color32) {
+fn paint_shape(pixels: &mut [Color32], (width, edge): (usize, usize), x: usize, ch: usize, shape: &Shape, color: Color32) {
     let [fr, fg, fb, _] = color.to_array().map(u32::from);
     let left = (x as i32 + shape.x).max(0) as usize;
-    let room = shape.width.min(width.saturating_sub(left));
+    let room = shape.width.min(edge.saturating_sub(left));
+    for (y, line) in shape.image.chunks_exact(shape.width).enumerate() {
+        let at = (shape.y as usize + y) * width + left;
+        if let Some(pixels) = pixels.get_mut(at..at + room) {
+            pixels.iter_mut().zip(line).for_each(|(p, over)| *p = p.blend(*over));
+        }
+    }
     for (y, line) in shape.cover.chunks_exact(shape.width).enumerate() {
         let y = shape.y + y as i32;
         if y < 0 || y >= ch as i32 {
@@ -581,6 +672,28 @@ mod tests {
         for c in ['ñ', '€', '─', '█', '🚀', '✅', '\u{10fffd}'] {
             letters.prepare(c, 0, false);
             assert!(letters.shapes[&(c, 0)].width > 0, "{c}");
+        }
+    }
+
+    #[test]
+    fn los_emojis_en_color_caben_en_su_sitio() {
+        assert_eq!(['🚀', '日', '❤', '1'].map(|c| pictured(c, true, None)), [WIDE, 0, WIDE, 0]);
+        assert_eq!(['❤', '™', '1'].map(|c| pictured(c, false, Some('\u{fe0f}'))), [NARROW, NARROW, 0]);
+        assert_eq!((pictured('❤', false, None), pictured('⌚', true, Some('\u{fe0e}'))), (0, 0));
+        for size in [8.0, 15.0, 40.0] {
+            let mut letters = Letters::new("", size, 1.0);
+            for (c, kind) in [('🚀', WIDE), ('✅', WIDE), ('❤', NARROW)] {
+                letters.prepare(c, kind, false);
+                let shape = &letters.shapes[&(c, kind)];
+                assert!(shape.width > 0);
+                // En un equipo sin esa letra se quedan de un trazo.
+                if letters.pictures.as_ref().is_some_and(|p| p.is_some()) {
+                    let height = shape.image.len() / shape.width;
+                    let cells = if kind == WIDE { 2 } else { 1 };
+                    assert!(shape.x as usize + shape.width <= cells * letters.cell.0 && shape.y as usize + height <= letters.cell.1);
+                    assert!(shape.image.iter().filter(|p| p.a() > 200).count() * 6 > shape.image.len(), "{c} {size}");
+                }
+            }
         }
     }
 }

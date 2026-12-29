@@ -94,6 +94,8 @@ pub struct Session {
     pub id: u64,
     /// El nombre que se le ha puesto. Vacío, el de la carpeta.
     pub title: String,
+    /// Con qué número está guardada.
+    pub saved: Option<u64>,
     pub term: Arc<FairMutex<Term<Listener>>>,
     pub asked: Receiver<Asked>,
     pub size: WindowSize,
@@ -165,6 +167,7 @@ impl Session {
         let mut session = Self {
             id,
             title: String::new(),
+            saved: None,
             term,
             asked,
             size,
@@ -206,7 +209,7 @@ impl Session {
 
     pub fn resize(&mut self, size: WindowSize) {
         if (size.num_cols, size.num_lines) != (self.size.num_cols, self.size.num_lines) {
-            self.term.lock().resize(TermSize::new(size.num_cols as usize, size.num_lines as usize));
+            resize(&mut self.term.lock(), size.num_cols as usize, size.num_lines as usize);
         }
         self.size = size;
         let _ = self.pty.send(Msg::Resize(size));
@@ -365,6 +368,21 @@ impl Session {
     }
 }
 
+/// Al estrecharse, las líneas partidas empujan a las de antes fuera de la vista
+/// aunque quede sitio debajo: se vuelven a traer las que quepan.
+fn resize<T: EventListener>(term: &mut Term<T>, columns: usize, rows: usize) {
+    let before = term.grid().history_size();
+    term.resize(TermSize::new(columns, rows));
+    let pushed = term.grid().history_size().saturating_sub(before);
+    let free = rows.saturating_sub(term.grid().cursor.point.line.0.max(0) as usize + 1);
+    let back = pushed.min(free).min(rows.saturating_sub(1));
+    if back > 0 && !term.mode().contains(TermMode::ALT_SCREEN) {
+        // El motor las trae al crecer por abajo.
+        term.resize(TermSize::new(columns, rows - back));
+        term.resize(TermSize::new(columns, rows));
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         // El hilo suelta la terminal, y con eso el programa recibe el aviso de
@@ -418,6 +436,35 @@ fn branch_of(dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alacritty_terminal::{
+        event::VoidListener,
+        index::{Column, Line, Point},
+        vte::ansi::{Processor, StdSyncHandler},
+    };
+
+    #[test]
+    fn al_estrecharse_no_se_va_lo_de_arriba_si_cabe() {
+        let make = |lines: usize| {
+            let mut term = Term::new(term_config(100), &TermSize::new(40, 10), VoidListener);
+            let text: String = (0..lines).map(|i| format!("{i} {}\r\n", "x".repeat(28))).collect();
+            Processor::<StdSyncHandler>::new().advance(&mut term, (text + "fin").as_bytes());
+            term
+        };
+        let seen = |term: &Term<VoidListener>| {
+            let end = Point::new(term.bottommost_line(), term.last_column());
+            term.bounds_to_string(Point::new(Line(0), Column(0)), end)
+        };
+        let mut term = make(3);
+        resize(&mut term, 20, 10);
+        assert!(seen(&term).starts_with("0 xxx") && seen(&term).trim_end().ends_with("fin"), "{}", seen(&term));
+        assert_eq!((term.grid().history_size(), term.grid().cursor.point.line), (0, Line(6)));
+        // Lo que no cabe sigue estando más arriba, y vuelve al ensanchar.
+        let mut term = make(8);
+        resize(&mut term, 20, 10);
+        assert_eq!((term.grid().history_size(), term.grid().cursor.point.line), (7, Line(9)));
+        resize(&mut term, 40, 10);
+        assert!(seen(&term).trim_end().ends_with("7 xxxxxxxxxxxxxxxxxxxxxxxxxxxx\nfin"), "{}", seen(&term));
+    }
 
     #[test]
     fn rama_en_una_copia_normal_y_en_un_worktree() {
