@@ -17,7 +17,12 @@ use alacritty_terminal::{
     },
     vte::ansi::{Color, CursorShape, NamedColor, Rgb},
 };
-use std::{collections::HashMap, path::PathBuf, process::Command};
+use std::{
+    collections::HashMap,
+    hash::{BuildHasherDefault, Hasher},
+    path::PathBuf,
+    process::Command,
+};
 use ui_kit::{Canvas, PxRect, egui::Color32, palette};
 
 /// Los dieciséis colores que eligen los programas: normales y vivos.
@@ -63,6 +68,26 @@ struct Shape {
     image: Vec<Color32>,
 }
 
+/// Las letras se buscan miles de veces por imagen, y la tabla normal gasta más en
+/// protegerse de claves con mala intención que en buscar.
+#[derive(Default)]
+struct Mix(u64);
+
+impl Hasher for Mix {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|b| self.write_u8(*b));
+    }
+    fn write_u8(&mut self, v: u8) {
+        self.write_u32(v as u32);
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0.rotate_left(5) ^ v as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
 /// En el estilo de una celda: un emoji en color, que ocupa dos o una.
 const WIDE: u8 = 4;
 const NARROW: u8 = 8;
@@ -84,7 +109,7 @@ pub struct Letters {
     /// hace falta: ocupa 10 MB.
     pictures: Option<Option<(PathBuf, u32)>>,
     open: Option<FontVec>,
-    shapes: HashMap<(char, u8), Shape>,
+    shapes: HashMap<(char, u8), Shape, BuildHasherDefault<Mix>>,
 }
 
 fn locate(pattern: &str) -> Option<(PathBuf, u32)> {
@@ -178,7 +203,7 @@ impl Letters {
         let emoji = FontRef::try_from_slice(epaint_default_fonts::NOTO_EMOJI_REGULAR).expect("letra incluida");
         let (made, name) = ((family.into(), size, scale), name.into());
         let styles = [Some(normal), None, None, None];
-        Self { made, name, cell, px, base, styles, others: vec![], emoji, pictures: None, open: None, shapes: HashMap::new() }
+        Self { made, name, cell, px, base, styles, others: vec![], emoji, pictures: None, open: None, shapes: Default::default() }
     }
 
     fn prepare(&mut self, c: char, kind: u8, mark: bool) {
@@ -573,16 +598,22 @@ fn paint_side(pixels: &mut [Color32], width: usize, margin: std::ops::Range<usiz
 /// `width` es lo que mide una fila de píxeles; de `edge` en adelante no es suyo.
 fn paint_row(pixels: &mut [Color32], (width, edge): (usize, usize), left: usize, cells: &[Cell], letters: &Letters) {
     let (cw, ch) = letters.cell;
-    for line in pixels.chunks_exact_mut(width) {
-        for (out, cell) in line[left..].chunks_exact_mut(cw).zip(cells) {
-            out.fill(cell.bg);
-        }
+    // El fondo es igual en todas las líneas de la fila.
+    let (first, rest) = pixels.split_at_mut(width);
+    let first = &mut first[left..left + cells.len() * cw];
+    for (out, cell) in first.chunks_exact_mut(cw).zip(cells) {
+        out.fill(cell.bg);
+    }
+    for line in rest.chunks_exact_mut(width) {
+        line[left..left + first.len()].copy_from_slice(first);
     }
     let thick = (ch / 14).max(1);
     for (i, cell) in cells.iter().enumerate() {
         let x = left + i * cw;
         for (c, style) in [(cell.c, cell.style), (cell.mark, 0)] {
-            if let Some(shape) = letters.shapes.get(&(c, style)).filter(|s| s.width > 0) {
+            if c > ' '
+                && let Some(shape) = letters.shapes.get(&(c, style)).filter(|s| s.width > 0)
+            {
                 paint_shape(pixels, (width, edge), x, ch, shape, cell.fg);
             }
         }
@@ -695,5 +726,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Lo que cuesta cada imagen con todo cambiando, en un monitor de 1440p:
+    /// `cargo test --release -p term-rs -- --ignored medir_dibujo --nocapture`
+    #[test]
+    #[ignore]
+    fn medir_dibujo() {
+        use crate::session::{Launch, Session};
+        use alacritty_terminal::{event::WindowSize, grid::Scroll};
+        use std::time::Instant;
+        let mut letters = Letters::new("", 14.0, 1.0);
+        let (cw, ch) = letters.cell;
+        let (width, height) = (2560, 1440);
+        let size = ((width - 20) / cw, height / ch);
+        let line = "for i in $(seq 400); do printf '\\033[1;3%dm%07d\\033[0m murciélago ─┼─ \\033[48;5;%dm fondo \\033[0m texto normal de la línea, que llega un poco más allá de la mitad %s\\n' $((i%8)) $i $((i%256)) \"$(seq -s ' ' 45)\"; done; echo ya; sleep 60";
+        let launch = Launch { dir: None, command: ["bash", "-c", line].map(String::from).to_vec(), history: 1000 };
+        let window = WindowSize { num_lines: size.1 as u16, num_cols: size.0 as u16, cell_width: cw as u16, cell_height: ch as u16 };
+        let session = Session::start(1, &launch, window, Default::default()).unwrap();
+        while !session.term.lock().grid().display_iter().any(|c| c.c == 'y' && c.point.column.0 == 0) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut screen = Screen { size, ..Default::default() };
+        let mut pixels = vec![Color32::TRANSPARENT; width * height];
+        let (mut read, mut paint) = (vec![], vec![]);
+        for now in 1..=300 {
+            let mut term = session.term.lock();
+            term.scroll_display(Scroll::Delta(if now % 100 < 50 { 1 } else { -1 }));
+            let orders = session.orders();
+            let look = Look { scheme: &SCHEMES[0].1, focused: true, search: None, orders: &orders, pointed: None };
+            let start = Instant::now();
+            screen.collect(&term, look, now);
+            read.push(start.elapsed().as_secs_f64() * 1e3);
+            let start = Instant::now();
+            let mut canvas = Canvas { width, height, pixels: &mut pixels };
+            screen.paint(&mut canvas, [0, 0, width as i32, height as i32], &mut letters, now - 1);
+            paint.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+        for (name, mut times) in [("leer", read), ("pintar", paint)] {
+            times.sort_by(f64::total_cmp);
+            println!("{name}: mediana {:.2} ms, p95 {:.2}", times[150], times[285]);
+        }
+        println!("{} x {} letras; huella {:x}", size.0, size.1, print_of(&pixels));
+    }
+
+    /// Para ver que un cambio no mueve ni un píxel.
+    fn print_of(pixels: &[Color32]) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        pixels.hash(&mut hasher);
+        hasher.finish()
     }
 }
