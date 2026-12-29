@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal (term-rs)
+Comment=Terminal
+Exec=/usr/bin/term-rs
+Icon=term-rs
+Categories=System;TerminalEmulator;
+StartupWMClass=term-rs

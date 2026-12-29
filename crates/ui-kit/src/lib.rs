@@ -1,4 +1,4 @@
-//! Capa de ventana común a clip-rs, shot-rs y clock-rs: superficies Wayland en memoria
+//! Capa de ventana común a todas las aplicaciones: superficies Wayland en memoria
 //! compartida y egui pintado por software. Sin GPU, sin toolkit y sin bucle
 //! oculto: el proceso vive lo que vive la ventana.
 
@@ -22,7 +22,7 @@ pub use egui;
 pub use memory::save_memory;
 pub use raster::{Canvas, Painter};
 pub use shortcut::ShortcutEditor;
-pub use window::{App, OutputInfo, Placement, run};
+pub use window::{App, Frames, OutputInfo, Placement, PxRect, Waker, run};
 
 /// Dibuja una aplicación en memoria, sin compositor: un fotograma por cada
 /// lote de eventos. Sirve para probar interfaces y ver cómo quedan.
@@ -45,7 +45,9 @@ pub fn render_offscreen(app: &mut dyn App, size: [usize; 2], frames: Vec<Vec<egu
         let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
         pixels.fill(egui::Color32::TRANSPARENT);
         let mut canvas = Canvas { width: size[0], height: size[1], pixels: &mut pixels };
-        app.background(0, &mut canvas, 1.0);
+        if app.repaint(0, &mut canvas, 1.0, Frames { kept: 0, shown: 0, now: i as u64 + 1 }).is_none() {
+            app.background(0, &mut canvas, 1.0);
+        }
         painter.paint(&mut canvas, &prims, out.textures_delta, 1.0);
     }
     pixels

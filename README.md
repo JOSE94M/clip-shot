@@ -1,8 +1,8 @@
-# clip-rs, shot-rs, clock-rs y files-rs
+# clip-rs, shot-rs, clock-rs, files-rs y term-rs
 
-<img src="packaging/icons/clip-rs.svg" width="72" alt="clip-rs"> <img src="packaging/icons/shot-rs.svg" width="72" alt="shot-rs"> <img src="packaging/icons/clock-rs.svg" width="72" alt="clock-rs"> <img src="packaging/icons/files-rs.svg" width="72" alt="files-rs">
+<img src="packaging/icons/clip-rs.svg" width="72" alt="clip-rs"> <img src="packaging/icons/shot-rs.svg" width="72" alt="shot-rs"> <img src="packaging/icons/clock-rs.svg" width="72" alt="clock-rs"> <img src="packaging/icons/files-rs.svg" width="72" alt="files-rs"> <img src="packaging/icons/term-rs.svg" width="72" alt="term-rs">
 
-Historial del portapapeles, capturas con anotaciones, reloj con cuentas atrás y alarmas y gestor de archivos, nativos en Rust para Wayland (COSMIC, KDE, Hyprland, Sway). Sin GPU, WebView ni conexión a Internet.
+Historial del portapapeles, capturas con anotaciones, reloj con cuentas atrás y alarmas, gestor de archivos y terminal, nativos en Rust para Wayland (COSMIC, KDE, Hyprland, Sway). Sin GPU, WebView ni conexión a Internet.
 
 ## Instalar
 
@@ -69,12 +69,28 @@ Ctrl y la rueda, o Ctrl y `+` o `-`, cambian el tamaño de los archivos entre el
 
 El ojo de la barra o Ctrl+H enseñan y esconden los archivos ocultos, también al buscar. Se recuerda para la próxima vez.
 
+## Terminal
+
+`term-rs` abre tu shell; `term-rs -w carpeta` empieza en esa carpeta y `term-rs -e orden` ejecuta una orden. Las terminales abiertas salen a la izquierda, con lo que tienen en marcha y cuánto llevan.
+
+| Atajo | |
+|---|---|
+| Ctrl+Mayús+T, Ctrl+Mayús+W | Abrir otra en la misma carpeta, cerrar |
+| Ctrl+Tab | La siguiente; con Mayús, la anterior |
+| Ctrl+Mayús+L | Mostrar u ocultar la lista |
+| Ctrl+Mayús+F | Buscar en lo que ha salido |
+| Ctrl+Mayús+C, Ctrl+Mayús+V | Copiar y pegar; el botón derecho y Ctrl+V también pegan |
+| Ctrl y `+`, `-` o la rueda | Tamaño de la letra |
+
+Pregunta antes de cerrar algo en marcha y antes de pegar varias líneas que se ejecutarían solas. Ctrl+V se puede dejar para los programas en Ajustes → Uso. Los emojis salen en un color.
+
 ## Cómo está hecho
 
 - `crates/ui-kit`: ventana Wayland (`wl_shm`) y egui pintado por software.
 - `clip/`: `core` (tipos y configuración), `wayland` (data-control, app activa, pegado), `storage` (SQLite e imágenes por hash), `ipc` (socket), `ui`, `app`.
 - `shot/`: `capture` (ext-image-copy-capture → wlr-screencopy → portal), `editor` (escena vectorial), `export`, `config`, `ui`, `app`.
 - `files/`: `app` (ventana), `index` (buscador de todo el disco), `ops` (copiar, mover, papelera y deshacer).
+- `term/`: `session` (el programa y su pantalla, con el motor de Alacritty), `grid` (pintar el texto), `window`.
 - `pulso/`: CPU, GPU, RAM y red en el panel de COSMIC, en una ventana o en Waybar. Es un proyecto aparte que usa `ui-kit`.
 - `clock/`: `alerts` (tiempos y archivo), `schedule` (systemd), `window`, `ring` (aviso y sonido).
 

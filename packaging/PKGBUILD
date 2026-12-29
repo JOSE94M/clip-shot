@@ -1,7 +1,7 @@
 # Paquete local: ejecutar «makepkg -si» dentro de esta carpeta.
 # Para publicarlo en AUR hay que añadir la URL del repositorio en `source`.
 pkgbase=clip-shot
-pkgname=(clip-rs shot-rs clock-rs files-rs)
+pkgname=(clip-rs shot-rs clock-rs files-rs term-rs)
 pkgver=0.7.1
 pkgrel=1
 arch=(x86_64)
@@ -50,4 +50,11 @@ package_files-rs() {
         "poppler: miniaturas de PDF" "ffmpeg: miniaturas de vídeo" "udisks2: discos USB" "gvfs: carpetas de red")
     _install files-rs
     install -Dm644 "$_root/packaging/files-rs.service" "$pkgdir/usr/lib/systemd/user/files-rs.service"
+}
+
+package_term-rs() {
+    pkgdesc="Terminal ligera para Wayland"
+    depends=(gcc-libs libxkbcommon)
+    optdepends=("fontconfig: elegir la letra")
+    _install term-rs
 }

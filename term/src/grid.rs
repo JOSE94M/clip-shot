@@ -1,0 +1,498 @@
+//! El texto de la terminal, pintado directamente en los píxeles. Solo se
+//! repintan las líneas que han cambiado.
+
+use crate::session::Listener;
+use ab_glyph::{Font, FontRef, FontVec, Glyph, GlyphId, OutlinedGlyph, PxScale, ScaleFont, point};
+use alacritty_terminal::{
+    grid::Dimensions,
+    index::{Direction, Line, Point},
+    term::{
+        Term,
+        cell::Flags,
+        color::Colors,
+        search::{RegexIter, RegexSearch},
+    },
+    vte::ansi::{Color, CursorShape, NamedColor, Rgb},
+};
+use std::{collections::HashMap, process::Command};
+use ui_kit::{Canvas, PxRect, egui::Color32, palette};
+
+/// Los dieciséis colores que eligen los programas: normales y vivos.
+pub type Scheme = [[u8; 3]; 16];
+pub const SCHEMES: [(&str, Scheme); 2] = [
+    (
+        "Suaves",
+        [
+            [0x3a, 0x39, 0x42], [0xf0, 0x85, 0x7d], [0xa9, 0xc0, 0x8f], [0xf0, 0xc6, 0x74],
+            [0xa9, 0x9b, 0xee], [0xf2, 0x9b, 0xb8], [0xb4, 0xba, 0xd8], [0xc9, 0xc8, 0xce],
+            [0x85, 0x83, 0x90], [0xff, 0x9d, 0x8f], [0xc2, 0xd6, 0xaa], [0xff, 0xda, 0x96],
+            [0xbf, 0xb2, 0xf0], [0xff, 0xb8, 0xce], [0xcd, 0xd2, 0xea], [0xf3, 0xf1, 0xf9],
+        ],
+    ),
+    (
+        "Clásicos",
+        [
+            [0x2e, 0x34, 0x36], [0xe0, 0x4b, 0x4b], [0x6f, 0xb8, 0x3a], [0xd3, 0xb0, 0x1c],
+            [0x5c, 0x8f, 0xdd], [0xb0, 0x7c, 0xc4], [0x2f, 0xb0, 0xb4], [0xd3, 0xd7, 0xcf],
+            [0x7a, 0x7d, 0x78], [0xff, 0x6b, 0x6b], [0x9a, 0xe8, 0x4a], [0xfc, 0xe9, 0x4f],
+            [0x86, 0xb3, 0xf5], [0xd8, 0xa0, 0xe0], [0x5a, 0xe6, 0xe6], [0xf3, 0xf3, 0xf0],
+        ],
+    ),
+];
+
+/// Aire alrededor del texto, en puntos.
+pub const PAD: f32 = 10.0;
+const SELECTED: Color32 = Color32::from_rgb(0x52, 0x42, 0x7e);
+const FOUND: Color32 = Color32::from_rgb(0x5c, 0x47, 0x1c);
+
+/// Cuánto tapa la letra cada píxel, y dónde empieza dentro de la celda.
+#[derive(Default)]
+struct Shape {
+    x: i32,
+    y: i32,
+    width: usize,
+    cover: Vec<u8>,
+}
+
+pub struct Letters {
+    /// Con qué se han hecho: letra, tamaño en puntos y escala.
+    pub made: (String, f32, f32),
+    pub cell: (usize, usize),
+    px: PxScale,
+    base: f32,
+    /// Normal, negrita, cursiva y las dos, según hacen falta.
+    styles: [Option<FontVec>; 4],
+    name: String,
+    /// Las que se han ido cargando para lo que les falta a esas.
+    others: Vec<FontVec>,
+    /// Emojis de un trazo, que van incluidos.
+    emoji: FontRef<'static>,
+    shapes: HashMap<(char, u8), Shape>,
+}
+
+fn load(pattern: &str) -> Option<FontVec> {
+    let out = Command::new("fc-match").args(["-f", "%{file}\n%{index}", "--", pattern]).output().ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let (file, index) = text.split_once('\n')?;
+    // Los números altos piden una variante, que aquí no se distingue.
+    FontVec::try_from_vec_and_index(std::fs::read(file).ok()?, index.parse::<u32>().ok()? & 0xffff).ok()
+}
+
+fn style(name: &str, kind: u8) -> FontVec {
+    let style = ["", ":bold", ":italic", ":bold:italic"][kind as usize];
+    let included = || FontVec::try_from_vec(epaint_default_fonts::HACK_REGULAR.to_vec()).expect("letra incluida");
+    load(&format!("{name}{style}")).unwrap_or_else(included)
+}
+
+/// Las letras de ancho fijo que hay instaladas.
+pub fn families() -> Vec<String> {
+    let out = Command::new("fc-list").args([":spacing=100:lang=es", "family"]).output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let mut names: Vec<_> = text.lines().filter_map(|l| l.split(',').next()).map(|n| n.replace('\\', "")).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+impl Letters {
+    pub fn new(family: &str, size: f32, scale: f32) -> Self {
+        // Los dos puntos y las comas separan opciones en fontconfig.
+        let name: String = family.chars().filter(|c| c.is_alphanumeric() || " _.".contains(*c)).collect();
+        let name = if name.is_empty() { "monospace" } else { &name };
+        let normal = style(name, 0);
+        let px = PxScale::from(size * scale * normal.height_unscaled() / normal.units_per_em().unwrap_or(1000.0));
+        let f = normal.as_scaled(px);
+        let cell = (f.h_advance(f.glyph_id('M')).round().max(1.0) as usize, (f.height() + f.line_gap()).ceil().max(1.0) as usize);
+        let base = (f.ascent() + f.line_gap() / 2.0).round();
+        let emoji = FontRef::try_from_slice(epaint_default_fonts::NOTO_EMOJI_REGULAR).expect("letra incluida");
+        let (made, name) = ((family.into(), size, scale), name.into());
+        let styles = [Some(normal), None, None, None];
+        Self { made, name, cell, px, base, styles, others: vec![], emoji, shapes: HashMap::new() }
+    }
+
+    fn prepare(&mut self, c: char, kind: u8, mark: bool) {
+        if c <= ' ' || self.shapes.contains_key(&(c, kind)) {
+            return;
+        }
+        let has = |f: &FontVec| f.glyph_id(c) != GlyphId(0);
+        let font = self.styles[kind as usize].get_or_insert_with(|| style(&self.name, kind));
+        let mut outline = draw(font, c, self.px, self.base);
+        if outline.is_none() && !has(font) {
+            if !self.others.iter().any(has)
+                && let Some(font) = load(&format!("monospace:charset={:x}", c as u32)).filter(has)
+            {
+                self.others.push(font);
+            }
+            let other = self.others.iter().find(|f| has(f));
+            // Las de emojis traen dibujos en color, sin contorno: valen las de un trazo.
+            outline = other.and_then(|f| draw(f, c, self.px, self.base));
+            outline = outline.or_else(|| draw(&self.emoji, c, self.px, self.base));
+            // Un cuadro donde falta: en blanco parecería que no hay nada.
+            if outline.is_none() && !mark {
+                outline = self.styles[0].as_ref().and_then(|f| draw(f, '□', self.px, self.base));
+            }
+        }
+        let shape = outline.map_or_else(Shape::default, |o| {
+            let b = o.px_bounds();
+            let (width, height) = (b.width() as usize, b.height() as usize);
+            let mut cover = vec![0; width * height];
+            o.draw(|x, y, v| {
+                if let Some(p) = cover.get_mut(y as usize * width + x as usize) {
+                    *p = (v.clamp(0.0, 1.0) * 255.0) as u8;
+                }
+            });
+            Shape { x: b.min.x as i32, y: b.min.y as i32, width, cover }
+        });
+        self.shapes.insert((c, kind), shape);
+    }
+}
+
+fn draw(font: &impl Font, c: char, px: PxScale, base: f32) -> Option<OutlinedGlyph> {
+    let id = Some(font.glyph_id(c)).filter(|id| *id != GlyphId(0))?;
+    let glyph: Glyph = id.with_scale_and_position(px, point(0.0, base));
+    font.outline_glyph(glyph)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Cell {
+    c: char,
+    /// Un acento suelto que va encima, o `\0`.
+    mark: char,
+    /// 1 negrita y 2 cursiva.
+    style: u8,
+    /// 1 subrayado, 2 tachado, 4 cursor en barra, 8 debajo y 16 hueco.
+    lines: u8,
+    fg: Color32,
+    bg: Color32,
+}
+
+/// Los píxeles de una fila y lo que hay en ella.
+type Row<'a> = (&'a mut [Color32], &'a [Cell]);
+
+#[derive(Default)]
+pub struct Screen {
+    /// Columnas y filas.
+    pub size: (usize, usize),
+    cells: Vec<Cell>,
+    new: Vec<Cell>,
+    /// En qué fotograma cambió cada fila, y todas a la vez.
+    changed: Vec<u64>,
+    reset: u64,
+    /// Filas que ocupa la barra de desplazamiento.
+    bar: (usize, usize),
+}
+
+/// Cómo se ve: lo que no depende de la terminal.
+pub struct Look<'a> {
+    pub scheme: &'a Scheme,
+    pub focused: bool,
+    pub search: Option<&'a mut RegexSearch>,
+}
+
+fn color(c: Color, colors: &Colors, scheme: &Scheme) -> Color32 {
+    match c {
+        Color::Spec(Rgb { r, g, b }) => Color32::from_rgb(r, g, b),
+        Color::Named(n) => indexed(n as usize, colors, scheme),
+        Color::Indexed(i) => indexed(i as usize, colors, scheme),
+    }
+}
+
+/// Los programas ponen letra blanca sobre rojo contando con un rojo oscuro: si
+/// no se distinguen, la letra pasa a negra o a blanca.
+fn readable(fg: Color32, bg: Color32) -> Color32 {
+    let light = |c: Color32| (c.r() as i32 * 3 + c.g() as i32 * 6 + c.b() as i32) / 10;
+    match light(bg) {
+        l if (light(fg) - l).abs() >= 90 => fg,
+        l if l > 120 => Color32::from_rgb(0x16, 0x15, 0x1a),
+        _ => Color32::WHITE,
+    }
+}
+
+/// Por su número: los 256 y, detrás, los del fondo, el texto y el cursor.
+pub fn indexed(index: usize, colors: &Colors, scheme: &Scheme) -> Color32 {
+    let rgb = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
+    if let Some(Rgb { r, g, b }) = colors[index] {
+        return Color32::from_rgb(r, g, b);
+    }
+    const DIM: usize = NamedColor::DimBlack as usize;
+    const DIM_END: usize = NamedColor::DimWhite as usize;
+    match index {
+        0..16 => rgb(scheme[index]),
+        16..232 => {
+            let i = index as u8 - 16;
+            rgb([i / 36, i / 6 % 6, i % 6].map(|v| if v == 0 { 0 } else { v * 40 + 55 }))
+        }
+        232..256 => rgb([(index as u8 - 232) * 10 + 8; 3]),
+        DIM..=DIM_END => rgb(scheme[index - DIM].map(|v| v / 3 * 2)),
+        _ if index == NamedColor::Background as usize => palette().bg,
+        _ if index == NamedColor::Cursor as usize => palette().highlight,
+        _ => palette().text,
+    }
+}
+
+impl Screen {
+    /// Coge lo que se ve ahora y apunta en `now` las filas que han cambiado.
+    pub fn collect(&mut self, term: &Term<Listener>, look: Look, now: u64) {
+        let show = term.renderable_content();
+        let p = palette();
+        let (columns, rows) = self.size;
+        let blank = Cell { c: ' ', mark: '\0', style: 0, lines: 0, fg: p.text, bg: p.bg };
+        self.new.clear();
+        self.new.resize(columns * rows, blank);
+        let offset = show.display_offset;
+        let place = |at: Point| {
+            let row = usize::try_from(at.line.0 + offset as i32).ok()?;
+            (row < rows && at.column.0 < columns).then_some(row * columns + at.column.0)
+        };
+        for item in show.display_iter {
+            let Some(at) = place(item.point) else { continue };
+            let (mut fg, mut bg) = (color(item.fg, show.colors, look.scheme), color(item.bg, show.colors, look.scheme));
+            let plain = matches!(item.bg, Color::Named(_) | Color::Indexed(0..16));
+            // Los cuadros, bloques y flechas de adorno son dibujo, no letra.
+            let drawing = matches!(item.c, '\u{2500}'..='\u{25ff}' | '\u{e000}'..='\u{f8ff}');
+            if plain && bg != p.bg && !drawing {
+                fg = readable(fg, bg);
+            }
+            if item.flags.contains(Flags::DIM) {
+                fg = fg.lerp_to_gamma(bg, 0.35);
+            }
+            if item.flags.contains(Flags::INVERSE) {
+                (fg, bg) = (bg, fg);
+            }
+            if show.selection.is_some_and(|s| s.contains(item.point)) {
+                (fg, bg) = (Color32::WHITE, SELECTED);
+            }
+            let hidden = item.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER | Flags::HIDDEN);
+            self.new[at] = Cell {
+                c: if hidden { ' ' } else { item.c },
+                mark: item.zerowidth().and_then(|z| z.first()).copied().unwrap_or('\0'),
+                style: item.flags.contains(Flags::BOLD) as u8 + 2 * item.flags.contains(Flags::ITALIC) as u8,
+                lines: item.flags.intersects(Flags::ALL_UNDERLINES) as u8 + 2 * item.flags.contains(Flags::STRIKEOUT) as u8,
+                fg,
+                bg,
+            };
+        }
+        if let Some(search) = look.search {
+            let (top, end) = (Line(-(offset as i32)), Line(rows as i32 - 1 - offset as i32));
+            let (start, end) = (Point::new(top, 0.into()), Point::new(end, (columns - 1).into()));
+            for found in RegexIter::new(start, end, Direction::Right, term, search) {
+                let (Some(a), Some(b)) = (place(*found.start()), place(*found.end())) else { continue };
+                for cell in self.new[a..=b].iter_mut().filter(|c| c.bg != SELECTED) {
+                    (cell.fg, cell.bg) = (Color32::WHITE, FOUND);
+                }
+            }
+        }
+        if let Some(at) = place(show.cursor.point) {
+            let cell = &mut self.new[at];
+            match show.cursor.shape {
+                CursorShape::Hidden => {}
+                _ if !look.focused => cell.lines |= 16,
+                CursorShape::Block => (cell.fg, cell.bg) = (p.bg, p.highlight),
+                CursorShape::Beam => cell.lines |= 4,
+                CursorShape::Underline => cell.lines |= 8,
+                CursorShape::HollowBlock => cell.lines |= 16,
+            }
+        }
+        // La barra solo sale al subir.
+        let total = term.total_lines().max(rows);
+        let bar = if offset == 0 {
+            (0, 0)
+        } else {
+            let size = (rows * rows / total).max(1);
+            let top = (total - rows - offset) * (rows - size) / (total - rows).max(1);
+            (top, top + size)
+        };
+        if self.cells.len() != self.new.len() || self.changed.len() != rows {
+            self.changed = vec![now; rows];
+            self.reset = now;
+        } else {
+            for (row, changed) in self.changed.iter_mut().enumerate() {
+                let line = row * columns..(row + 1) * columns;
+                let barred = |b: (usize, usize)| (b.0..b.1).contains(&row);
+                if self.cells[line.clone()] != self.new[line] || barred(bar) != barred(self.bar) {
+                    *changed = now;
+                }
+            }
+        }
+        self.bar = bar;
+        std::mem::swap(&mut self.cells, &mut self.new);
+    }
+
+    /// Ha cambiado algo después de ese fotograma.
+    pub fn newer(&self, shown: u64) -> bool {
+        self.changed.iter().any(|c| *c > shown)
+    }
+
+    /// Hay que pintarlo todo otra vez: ha cambiado la letra o el sitio.
+    pub fn restart(&mut self, now: u64) {
+        self.reset = now;
+        self.changed.fill(now);
+    }
+
+    /// Pinta en `area` las filas que han cambiado después de `since` y dice cuáles.
+    pub fn paint(&self, canvas: &mut Canvas, area: PxRect, letters: &mut Letters, since: u64) -> Vec<PxRect> {
+        let (columns, rows) = self.size;
+        let (cw, ch) = letters.cell;
+        let width = canvas.width;
+        let all = self.reset > since;
+        let p = palette();
+        if all {
+            for y in area[1]..area[3] {
+                canvas.pixels[y as usize * width..][area[0] as usize..area[2] as usize].fill(p.bg);
+            }
+        }
+        for (cells, _) in self.cells.chunks_exact(columns).zip(&self.changed).filter(|(_, c)| **c > since) {
+            for cell in cells {
+                letters.prepare(cell.c, cell.style, false);
+                letters.prepare(cell.mark, 0, true);
+            }
+        }
+        let pad = (PAD * letters.made.2).round() as usize;
+        let (left, top) = (area[0] as usize + pad, area[1] as usize);
+        let letters = &*letters;
+        let bar = |row: usize| (self.bar.0..self.bar.1).contains(&row);
+        let edge = area[2] as usize;
+        let mut work: Vec<_> = canvas.pixels[top * width..]
+            .chunks_exact_mut(ch * width)
+            .zip(self.cells.chunks_exact(columns))
+            .enumerate()
+            .filter(|(row, _)| self.changed[*row] > since)
+            .collect();
+        let paint = |lines: &mut [(usize, Row)]| {
+            for (row, (pixels, cells)) in lines {
+                paint_row(pixels, width, left, cells, letters);
+                // Hasta el borde: la última columna no siempre llega.
+                let bar = bar(*row).then_some(p.border);
+                for line in pixels.chunks_exact_mut(width) {
+                    line[left + columns * cw..edge].fill(p.bg);
+                    if let Some(color) = bar {
+                        line[edge.saturating_sub(5)..edge - 1].fill(color);
+                    }
+                }
+            }
+        };
+        // Muchas a la vez se reparten; para unas pocas no compensa abrir hilos.
+        if work.len() * ch * columns * cw >= 700_000 {
+            let share = work.len().div_ceil(4);
+            std::thread::scope(|s| {
+                let mut parts = work.chunks_mut(share);
+                let first = parts.next();
+                parts.for_each(|part| drop(s.spawn(|| paint(part))));
+                first.into_iter().for_each(paint);
+            });
+        } else {
+            paint(&mut work);
+        }
+        if all {
+            return vec![area];
+        }
+        let mut out: Vec<PxRect> = vec![];
+        for row in (0..rows).filter(|r| self.changed[*r] > since) {
+            let y = (top + row * ch) as i32;
+            match out.last_mut() {
+                Some(last) if last[3] == y => last[3] += ch as i32,
+                _ => out.push([area[0], y, area[2], y + ch as i32]),
+            }
+        }
+        out
+    }
+}
+
+fn paint_row(pixels: &mut [Color32], width: usize, left: usize, cells: &[Cell], letters: &Letters) {
+    let (cw, ch) = letters.cell;
+    for line in pixels.chunks_exact_mut(width) {
+        for (out, cell) in line[left..].chunks_exact_mut(cw).zip(cells) {
+            out.fill(cell.bg);
+        }
+    }
+    let thick = (ch / 14).max(1);
+    for (i, cell) in cells.iter().enumerate() {
+        let x = left + i * cw;
+        for (c, style) in [(cell.c, cell.style), (cell.mark, 0)] {
+            if let Some(shape) = letters.shapes.get(&(c, style)).filter(|s| s.width > 0) {
+                paint_shape(pixels, width, x, ch, shape, cell.fg);
+            }
+        }
+        if cell.lines == 0 {
+            continue;
+        }
+        let mut fill = |x0: usize, x1: usize, y0: usize, y1: usize, color: Color32| {
+            for y in y0..y1.min(ch) {
+                pixels[y * width + x + x0..y * width + x + x1].fill(color);
+            }
+        };
+        let under = (letters.base as usize + 2 * thick).min(ch - thick);
+        let cursor = palette().highlight;
+        if cell.lines & 1 != 0 {
+            fill(0, cw, under, under + thick, cell.fg);
+        }
+        if cell.lines & 2 != 0 {
+            fill(0, cw, ch / 2, ch / 2 + thick, cell.fg);
+        }
+        if cell.lines & 4 != 0 {
+            fill(0, (2 * thick).min(cw), 0, ch, cursor);
+        }
+        if cell.lines & 8 != 0 {
+            fill(0, cw, ch - 2 * thick, ch, cursor);
+        }
+        if cell.lines & 16 != 0 {
+            fill(0, cw, 0, thick, cursor);
+            fill(0, cw, ch - thick, ch, cursor);
+            fill(0, thick, 0, ch, cursor);
+            fill(cw - thick.min(cw), cw, 0, ch, cursor);
+        }
+    }
+}
+
+fn paint_shape(pixels: &mut [Color32], width: usize, x: usize, ch: usize, shape: &Shape, color: Color32) {
+    let [fr, fg, fb, _] = color.to_array().map(u32::from);
+    let left = (x as i32 + shape.x).max(0) as usize;
+    let room = shape.width.min(width.saturating_sub(left));
+    for (y, line) in shape.cover.chunks_exact(shape.width).enumerate() {
+        let y = shape.y + y as i32;
+        if y < 0 || y >= ch as i32 {
+            continue;
+        }
+        let at = y as usize * width + left;
+        for (p, a) in pixels[at..at + room].iter_mut().zip(line) {
+            match *a {
+                0 => {}
+                255 => *p = color,
+                a => {
+                    let a = a as u32;
+                    let [r, g, b, _] = p.to_array().map(u32::from);
+                    let mix = |x: u32, y: u32| ((x * (255 - a) + y * a + 127) / 255) as u8;
+                    *p = Color32::from_rgb(mix(r, fr), mix(g, fg), mix(b, fb));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn las_letras_se_leen_sobre_cualquier_fondo() {
+        for (_, scheme) in SCHEMES {
+            for bg in scheme {
+                let bg = Color32::from_rgb(bg[0], bg[1], bg[2]);
+                for fg in scheme.iter().map(|c| Color32::from_rgb(c[0], c[1], c[2])) {
+                    let light = |c: Color32| (c.r() as i32 * 3 + c.g() as i32 * 6 + c.b() as i32) / 10;
+                    assert!((light(readable(fg, bg)) - light(bg)).abs() >= 90, "{fg:?} {bg:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn las_letras_raras_tambien_se_dibujan() {
+        let mut letters = Letters::new("", 15.0, 1.0);
+        // La última no está en ninguna letra.
+        for c in ['ñ', '€', '─', '█', '🚀', '✅', '\u{10fffd}'] {
+            letters.prepare(c, 0, false);
+            assert!(letters.shapes[&(c, 0)].width > 0, "{c}");
+        }
+    }
+}

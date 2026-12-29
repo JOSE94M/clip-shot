@@ -73,6 +73,10 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 /// ritmo de lo que no se pinta, y un ratón puede avisar 1000 veces por segundo.
 const UNCHANGED_PAUSE: Duration = Duration::from_millis(8);
 
+/// Lo mínimo entre dos fotogramas de una ventana que se pinta por partes: si no
+/// para de cambiar, más de 125 por segundo no se aprovechan.
+const PARTS_PACE: Duration = Duration::from_millis(8);
+
 /// Fotogramas iguales que se pintan tras cada cambio antes de empezar a
 /// saltárselos: sin ellos, COSMIC no llega a mostrar la ventana de ajustes.
 const SETTLE_FRAMES: u8 = 2;
@@ -96,6 +100,33 @@ pub struct OutputInfo {
     pub name: String,
 }
 
+/// Los fotogramas van numerados desde 1.
+#[derive(Clone, Copy, Debug)]
+pub struct Frames {
+    /// El que conserva el lienzo; 0 si no conserva nada y hay que pintarlo todo.
+    pub kept: u64,
+    /// El que se ve ahora; 0 si hay que pintar aunque no haya nada nuevo.
+    pub shown: u64,
+    /// El que se está pintando.
+    pub now: u64,
+}
+
+/// Despierta una ventana desde otro hilo. `Context::request_repaint` no avisa si
+/// egui ya tenía pedido otro fotograma, y lo nuevo esperaría a ese.
+#[derive(Clone)]
+pub struct Waker(Arc<std::os::fd::OwnedFd>);
+
+impl Waker {
+    /// El de la ventana que dibuja `ctx`. No hay si se dibuja sin escritorio.
+    pub fn of(ctx: &egui::Context) -> Option<Self> {
+        ctx.data(|d| d.get_temp(egui::Id::NULL))
+    }
+
+    pub fn wake(&self) {
+        let _ = rustix::io::write(&*self.0, &1u64.to_ne_bytes());
+    }
+}
+
 pub trait App {
     /// Se llama una vez por ventana, antes de su primer fotograma.
     fn opened(&mut self, _win: usize, _output: &OutputInfo) {}
@@ -103,6 +134,13 @@ pub trait App {
     /// ventana es transparente y solo se repinta lo que dibuja egui.
     fn background(&mut self, _win: usize, _canvas: &mut Canvas, _scale: f32) -> bool {
         false
+    }
+    /// En lugar de `background`, para un fondo que cambia por partes: pinta lo
+    /// que haya cambiado después del fotograma `kept` y dice dónde. Si no hay
+    /// nada nuevo después de `shown`, no pinta y devuelve la lista vacía.
+    /// Encima se pone lo que egui tenga en esas zonas.
+    fn repaint(&mut self, _win: usize, _canvas: &mut Canvas, _scale: f32, _frames: Frames) -> Option<Vec<PxRect>> {
+        None
     }
     fn ui(&mut self, win: usize, ui: &mut egui::Ui);
     fn shortcut_editor(&mut self, _win: usize) -> Option<&mut ShortcutEditor> {
@@ -115,6 +153,10 @@ pub trait App {
     }
     /// Lo devuelven las aplicaciones que copian y pegan.
     fn clipboard(&mut self) -> Option<&mut Clipboard> {
+        None
+    }
+    /// Título de una `Toplevel`, si cambia. De fábrica, el del principio.
+    fn title(&self) -> Option<String> {
         None
     }
     /// Hasta dónde se puede encoger una `Toplevel`. De fábrica, nada.
@@ -264,11 +306,12 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
         crate::dark_theme(&ctx);
         // Ctrl y + agrandaría lo dibujado, pero no la ventana: se saldría.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        let (waker, here) = (wake.clone(), std::thread::current().id());
+        let (waker, here) = (Waker(wake.clone()), std::thread::current().id());
+        ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, waker.clone()));
         ctx.set_request_repaint_callback(move |_| {
             // Lo que se pide al dibujar ya sale en `repaint_delay`.
             if std::thread::current().id() != here {
-                let _ = rustix::io::write(&*waker, &1u64.to_ne_bytes());
+                waker.wake();
             }
         });
         app.opened(win, &target.map(|i| st.outputs[i].1.clone()).unwrap_or_default());
@@ -288,6 +331,10 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
             opaque: false,
             shapes: Vec::new(),
             settled: 0,
+            frame: 0,
+            ui_frame: 0,
+            next_part: None,
+            title: None,
             events: Vec::new(),
             buffers: [None, None],
             on_screen: EMPTY,
@@ -323,6 +370,7 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
                 }
                 let colors = crate::palette();
                 st.draw(win, app, &qh)?;
+                st.windows[win].rename(app.title());
                 if crate::palette() != colors {
                     // Cada salida tiene su propio contexto. También hay que
                     // invalidar las que no recibieron el evento del selector.
@@ -379,7 +427,13 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
         if !fds[1].revents().is_empty() {
             let _ = rustix::io::read(&*wake, &mut [0u8; 8]);
             let now = Instant::now();
-            st.windows.iter_mut().for_each(|w| w.repaint_at = Some(now));
+            for w in &mut st.windows {
+                w.repaint_at = Some(now);
+                // Lo que avisa de fuera trae algo nuevo: no espera a la pausa.
+                if let Some(next) = w.next_part {
+                    w.paused_until = w.paused_until.min(next);
+                }
+            }
         }
         if fds[0].revents().is_empty() {
             drop(guard);
@@ -426,7 +480,7 @@ enum Role {
 }
 
 /// Rectángulo en píxeles `[x0, y0, x1, y1)`.
-type PxRect = [i32; 4];
+pub type PxRect = [i32; 4];
 const EMPTY: PxRect = [i32::MAX, i32::MAX, 0, 0];
 
 fn union(a: PxRect, b: PxRect) -> PxRect {
@@ -453,6 +507,12 @@ struct Window {
     shapes: Vec<egui::epaint::ClippedShape>,
     /// Fotogramas iguales pintados desde el último cambio.
     settled: u8,
+    /// Número del último fotograma enviado, y del último en que cambió lo de egui.
+    frame: u64,
+    ui_frame: u64,
+    /// Si se pinta por partes, cuándo puede ir la siguiente.
+    next_part: Option<Instant>,
+    title: Option<String>,
     events: Vec<Event>,
     buffers: [Option<Buffer>; 2],
     on_screen: PxRect,
@@ -463,6 +523,15 @@ impl Window {
     fn pixel_size(&self) -> (usize, usize) {
         let px = |v: u32| ((v as f32 * self.scale).round() as usize).max(1);
         (px(self.size.0), px(self.size.1))
+    }
+
+    fn rename(&mut self, title: Option<String>) {
+        if title != self.title
+            && let (Some(title), Role::Xdg(_, top, _)) = (&title, &self.role)
+        {
+            top.set_title(title.clone());
+        }
+        self.title = title;
     }
 
     fn wants_frame(&self, now: Instant) -> bool {
@@ -490,6 +559,8 @@ struct Buffer {
     size: (usize, usize),
     busy: bool,
     painted: PxRect,
+    /// Fotograma que contiene; 0 si ninguno.
+    frame: u64,
 }
 
 impl Buffer {
@@ -505,7 +576,7 @@ impl Buffer {
         let format = if rgba { wl_shm::Format::Abgr8888 } else { wl_shm::Format::Argb8888 };
         let proxy = pool.create_buffer(0, size.0 as i32, size.1 as i32, size.0 as i32 * 4, format, qh, id);
         pool.destroy();
-        Ok(Self { proxy, ptr, len, size, busy: false, painted: EMPTY })
+        Ok(Self { proxy, ptr, len, size, busy: false, painted: EMPTY, frame: 0 })
     }
 
     fn pixels(&mut self) -> &mut [Color32] {
@@ -655,7 +726,7 @@ impl State {
         let mut canvas = Canvas { width: size.0, height: size.1, pixels: buffer.pixels() };
         Painter::default().paint(&mut canvas, &prims, out.textures_delta, scale);
         if !self.native_rgba {
-            swap_red_blue(canvas.pixels);
+            swap_red_blue(&mut canvas, [0, 0, size.0 as i32, size.1 as i32]);
         }
 
         // No es ninguna de las ventanas: lo que se avise de ella no cuenta.
@@ -729,23 +800,54 @@ impl State {
         let delay = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX);
         w.repaint_at = Instant::now().checked_add(delay).filter(|_| delay < Duration::from_secs(3600));
         let same = !w.dirty && !w.opaque && out.textures_delta.is_empty() && out.shapes == w.shapes;
-        if same && w.settled >= SETTLE_FRAMES {
+        let frame = w.frame + 1;
+        if !same {
+            w.ui_frame = frame;
+        }
+        let kept = if buffer.frame >= w.ui_frame { buffer.frame } else { 0 };
+        let settled = same && w.settled >= SETTLE_FRAMES;
+        let shown = if settled { w.frame } else { 0 };
+        let mut canvas = Canvas { width: size.0, height: size.1, pixels: buffer.pixels() };
+        let parts = app.repaint(win, &mut canvas, w.scale, Frames { kept, shown, now: frame });
+        if parts.is_some() && w.next_part.is_none() {
+            w.next_part = Some(self.start);
+        }
+        if parts.as_ref().is_none_or(Vec::is_empty) && settled {
             w.paused_until = Instant::now() + UNCHANGED_PAUSE;
             if win == self.pointer_win {
                 self.set_cursor(out.platform_output.cursor_icon);
             }
             return Ok(());
         }
-        w.settled = if same { w.settled + 1 } else { 0 };
+        w.settled = if same { w.settled.saturating_add(1) } else { 0 };
         w.shapes.clone_from(&out.shapes);
         let prims = w.ctx.tessellate(out.shapes, out.pixels_per_point);
 
         let previous = buffer.painted;
         let mut canvas = Canvas { width: size.0, height: size.1, pixels: buffer.pixels() };
         let full = [0, 0, size.0 as i32, size.1 as i32];
-        w.opaque = app.background(win, &mut canvas, w.scale);
-        let painted = if w.opaque { full } else { bounds(&prims, w.scale, full) };
-        if !w.opaque && previous[0] < previous[2] {
+        if let Some(parts) = &parts
+            && kept > 0
+        {
+            for part in parts {
+                let over = within(&prims, *part, w.scale);
+                if !over.is_empty() {
+                    w.painter.paint(&mut canvas, &over, Default::default(), w.scale);
+                }
+                if !self.native_rgba {
+                    swap_red_blue(&mut canvas, *part);
+                }
+                w.surface.damage_buffer(part[0], part[1], part[2] - part[0], part[3] - part[1]);
+            }
+            if parts.is_empty() {
+                w.surface.damage_buffer(0, 0, full[2], full[3]);
+            }
+            return self.send(win, slot, frame, out.platform_output.cursor_icon, qh);
+        }
+        w.opaque = parts.is_none() && app.background(win, &mut canvas, w.scale);
+        let whole = w.opaque || parts.is_some();
+        let painted = if whole { full } else { bounds(&prims, w.scale, full) };
+        if !whole && previous[0] < previous[2] {
             for y in previous[1]..previous[3] {
                 let row = y as usize * size.0;
                 canvas.pixels[row + previous[0] as usize..row + previous[2] as usize].fill(Color32::TRANSPARENT);
@@ -753,10 +855,7 @@ impl State {
         }
         w.painter.paint(&mut canvas, &prims, out.textures_delta, w.scale);
         if !self.native_rgba {
-            for y in painted[1]..painted[3] {
-                let row = y as usize * size.0;
-                swap_red_blue(&mut canvas.pixels[row + painted[0] as usize..row + painted[2] as usize]);
-            }
+            swap_red_blue(&mut canvas, painted);
         }
         buffer.painted = painted;
 
@@ -765,6 +864,13 @@ impl State {
         if damage[0] < damage[2] {
             w.surface.damage_buffer(damage[0], damage[1], damage[2] - damage[0], damage[3] - damage[1]);
         }
+        self.send(win, slot, frame, out.platform_output.cursor_icon, qh)
+    }
+
+    /// Le da al compositor lo que se acaba de pintar en ese búfer.
+    fn send(&mut self, win: usize, slot: usize, frame: u64, cursor: CursorIcon, qh: &QueueHandle<Self>) -> Result<()> {
+        let w = &mut self.windows[win];
+        let buffer = w.buffers[slot].as_mut().expect("recién pintado");
         match &w.viewport {
             Some(v) => v.set_destination(w.size.0 as i32, w.size.1 as i32),
             None => w.surface.set_buffer_scale(w.scale as i32),
@@ -773,11 +879,17 @@ impl State {
         w.surface.frame(qh, win);
         w.surface.commit();
         buffer.busy = true;
+        buffer.frame = frame;
+        w.frame = frame;
         w.waiting_frame = true;
         w.dirty = false;
+        if let Some(next) = &mut w.next_part {
+            *next = Instant::now() + PARTS_PACE;
+            w.paused_until = *next;
+        }
 
         if win == self.pointer_win {
-            self.set_cursor(out.platform_output.cursor_icon);
+            self.set_cursor(cursor);
         }
         Ok(())
     }
@@ -818,11 +930,26 @@ impl State {
     }
 }
 
-fn swap_red_blue(pixels: &mut [Color32]) {
-    for p in pixels {
-        let [r, g, b, a] = p.to_array();
-        *p = Color32::from_rgba_premultiplied(b, g, r, a);
+fn swap_red_blue(canvas: &mut Canvas, area: PxRect) {
+    for y in area[1].max(0)..area[3] {
+        let row = y as usize * canvas.width;
+        for p in &mut canvas.pixels[row + area[0] as usize..row + area[2] as usize] {
+            let [r, g, b, a] = p.to_array();
+            *p = Color32::from_rgba_premultiplied(b, g, r, a);
+        }
     }
+}
+
+/// Las mallas que tocan una zona, recortadas a ella.
+fn within(prims: &[egui::ClippedPrimitive], part: PxRect, scale: f32) -> Vec<egui::ClippedPrimitive> {
+    let [x0, y0, x1, y1] = part.map(|v| v as f32 / scale);
+    let part = Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
+    let touches = |p: &&egui::ClippedPrimitive| match &p.primitive {
+        egui::epaint::Primitive::Mesh(m) => !m.is_empty() && m.calc_bounds().intersect(p.clip_rect).intersect(part).is_positive(),
+        _ => false,
+    };
+    let cut = |p: &egui::ClippedPrimitive| egui::ClippedPrimitive { clip_rect: p.clip_rect.intersect(part), ..p.clone() };
+    prims.iter().filter(touches).map(cut).collect()
 }
 
 /// Zona que ocupan las mallas, recortada al lienzo.

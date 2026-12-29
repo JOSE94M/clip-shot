@@ -103,7 +103,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          for app in clip shot clock files pulso; do
+          for app in clip shot clock files term pulso; do
               test -f "dist/$app-rs_${version}_amd64.deb" || { echo "Falta $app-rs $version"; exit 1; }
           done
           (cd dist && sha256sum -- *.deb > SHA256SUMS)

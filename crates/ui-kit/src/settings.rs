@@ -174,7 +174,7 @@ impl Panel {
             self.draft = Theme::default();
         }
         if ui.button("Usar estos colores en las otras apps").clicked() {
-            let result = ["clip-rs", "shot-rs", "clock-rs", "files-rs"]
+            let result = ["clip-rs", "shot-rs", "clock-rs", "files-rs", "term-rs"]
                 .into_iter()
                 .filter(|app| *app != self.app)
                 .try_for_each(|app| self.draft.save(app));

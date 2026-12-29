@@ -1,0 +1,19 @@
+[package]
+name = "term-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+toml.workspace = true
+ui-kit.workspace = true
+epaint_default_fonts.workspace = true
+rustix = { workspace = true, features = ["termios"] }
+# Interpretar lo que mandan vim, htop o ssh: el motor de Alacritty.
+alacritty_terminal = "0.26"
+ab_glyph = "0.2"
+
+[dev-dependencies]
+image.workspace = true
