@@ -15,6 +15,7 @@ mod pack;
 mod pane;
 mod place;
 mod places;
+mod portal;
 mod preview;
 mod search;
 mod settings;
@@ -26,6 +27,8 @@ mod window;
 
 use anyhow::{Context as _, Result, bail};
 use std::{
+    io::BufRead,
+    os::fd::{AsFd, BorrowedFd},
     path::PathBuf,
     sync::{
         Arc, OnceLock,
@@ -44,7 +47,9 @@ Uso: files-rs [carpeta o archivo]…
   --select <ruta>…      abre la carpeta de cada cosa y la deja elegida
   --properties <ruta>…  además, enseña sus propiedades
   default on|off        abre aquí las carpetas de otros programas, o deja de hacerlo
+  chooser on|off        elige aquí los archivos de otros programas, o deja de hacerlo
   service               atiende «Mostrar en la carpeta» (lo arranca «default on»)
+  portal                atiende a quien pide elegir archivos (lo arranca el escritorio)
   version               muestra la versión";
 
 pub const SELECT: &str = "--select";
@@ -100,6 +105,9 @@ fn main() -> Result<()> {
             return Ok(());
         }
         ["service"] => return desktop::serve(),
+        ["portal"] => return portal::serve(),
+        [portal::CHOOSE] => return choose(),
+        ["chooser", on @ ("on" | "off")] => return desktop::set_chooser(on == "on"),
         ["default", on @ ("on" | "off")] => return desktop::set_default(on == "on"),
         [SELECT | PROPERTIES] => bail!("falta decir qué\n\n{HELP}"),
         [SELECT, ..] => how = Some(SELECT),
@@ -122,6 +130,12 @@ fn main() -> Result<()> {
     if paths.is_empty() {
         paths.push(places::home());
     }
+    let (config, cache) = prepare();
+    run(window::Files::new(paths, how, config, cache, places::trash()), "Archivos".into(), window::SIZE, None).map(drop)
+}
+
+/// Los ajustes y dónde se guardan las miniaturas.
+fn prepare() -> (settings::Config, PathBuf) {
     allow_many_files();
     // El de la maqueta elegida («Noche»).
     ui_kit::load_theme_or(settings::APP, ui_kit::Theme::preset(4));
@@ -129,16 +143,33 @@ fn main() -> Result<()> {
         eprintln!("Ajustes de fábrica: {e:#}");
         Default::default()
     });
-    let cache = places::xdg("XDG_CACHE_HOME", ".cache").join("thumbnails");
-    let before = config.clone();
-    let (width, height) = window::SIZE;
-    let placement = Placement::Toplevel { title: "Archivos".into(), app_id: settings::APP.into(), width, height };
-    let mut files = window::Files::new(paths, how, config, cache, places::trash());
-    let result = ui_kit::run(&mut files, placement, None);
+    (config, places::xdg("XDG_CACHE_HOME", ".cache").join("thumbnails"))
+}
+
+/// Elige para otra aplicación: ver `portal`.
+fn choose() -> Result<()> {
+    let mut text = Vec::new();
+    std::io::stdin().lock().read_until(portal::END, &mut text)?;
+    // Sin el final es que ya no hace falta.
+    let Some(text) = text.strip_suffix(&[portal::END]) else { return Ok(()) };
+    let request = toml::from_str(std::str::from_utf8(text)?)?;
+    let (config, cache) = prepare();
+    let (files, title) = window::Files::choosing(request, config, cache, places::trash());
+    let mut files = run(files, title, window::CHOOSER_SIZE, Some(std::io::stdin().as_fd()))?;
+    if let Some(answer) = files.answer() {
+        print!("{}", toml::to_string(&answer)?);
+    }
+    Ok(())
+}
+
+fn run(mut files: window::Files, title: String, (width, height): (u32, u32), cancel: Option<BorrowedFd>) -> Result<window::Files> {
+    let before = files.config().clone();
+    let placement = Placement::Toplevel { title, app_id: settings::APP.into(), width, height };
+    let result = ui_kit::run(&mut files, placement, cancel);
     // Si el escritorio cierra de golpe, que no queden copias a medias.
     files.stop();
     files.config().keep(&before)?;
-    result
+    result.map(|()| files)
 }
 
 /// Carpeta temporal vacía para una prueba.

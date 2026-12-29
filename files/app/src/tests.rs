@@ -7,6 +7,8 @@ use ui_kit::egui::{MouseWheelSource, MouseWheelUnit, RawInput, TouchPhase};
 
 #[path = "tests_ops.rs"]
 mod operations;
+#[path = "tests_chooser.rs"]
+mod choosing;
 
 /// Una ventana sin compositor, movida a base de eventos.
 struct Screen {

@@ -35,6 +35,42 @@ pub fn open(path: &Path) -> Result<()> {
     program.launch(path)
 }
 
+/// Los nombres de estos tipos y de los que incluyen, con comodines. `None` si
+/// vale cualquiera.
+pub fn globs(kinds: &[String]) -> Option<Vec<String>> {
+    globs_in(&data_dirs().iter().map(|d| d.join("mime")).collect::<Vec<_>>(), kinds)
+}
+
+fn globs_in(mime: &[PathBuf], kinds: &[String]) -> Option<Vec<String>> {
+    if kinds.iter().any(|k| ["*", "*/*", "application/octet-stream"].contains(&k.as_str())) {
+        return None;
+    }
+    let read = |name: &str| mime.iter().filter_map(|d| fs::read_to_string(d.join(name)).ok()).collect::<String>();
+    let (aliases, parents, globs) = (read("aliases"), read("subclasses"), read("globs2"));
+    let pairs = |text: &'_ str| text.lines().filter_map(|l| l.split_once(' ')).map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+    let mut wanted: HashSet<String> = kinds.iter().cloned().collect();
+    // Se puede pedir por el nombre antiguo.
+    wanted.extend(pairs(&aliases).into_iter().filter(|(old, _)| kinds.contains(old)).map(|(_, new)| new));
+    let parents = pairs(&parents);
+    let is_wanted = |wanted: &HashSet<String>, kind: &str| {
+        let whole = |k: &String| k.strip_suffix('*').is_some_and(|start| kind.starts_with(start));
+        wanted.contains(kind) || kinds.iter().any(whole) || (kind.starts_with("text/") && wanted.contains("text/plain"))
+    };
+    loop {
+        let more: Vec<_> = parents.iter().filter(|(child, up)| !wanted.contains(child) && is_wanted(&wanted, up)).map(|(c, _)| c.clone()).collect();
+        if more.is_empty() {
+            break;
+        }
+        wanted.extend(more);
+    }
+    let line = |l: &str| {
+        let mut parts = l.splitn(4, ':').skip(1);
+        let (kind, glob) = (parts.next()?, parts.next()?);
+        is_wanted(&wanted, kind).then(|| glob.to_string())
+    };
+    Some(globs.lines().filter(|l| !l.starts_with('#')).filter_map(line).collect())
+}
+
 /// Cuántas son recomendadas y todas ellas, con esas delante.
 pub type Choices = (usize, Vec<Program>);
 
@@ -138,7 +174,7 @@ impl Program {
     }
 }
 
-fn dirs(name: &str, usual: &str) -> Vec<PathBuf> {
+pub fn dirs(name: &str, usual: &str) -> Vec<PathBuf> {
     let value = std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| usual.into());
     value.split(':').map(PathBuf::from).filter(|p| p.is_absolute()).collect()
 }
@@ -411,6 +447,22 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn los_nombres_de_un_tipo_y_los_que_incluye() {
+        let dir = crate::test_dir("tipos-de-filtro");
+        fs::write(dir.join("globs2"), "# x\n50:image/png:*.png\n50:image/jpeg:*.jpg\n50:text/plain:*.txt\n50:text/css:*.css\n50:application/json:*.json\n50:application/x-otro:*.otro\n").unwrap();
+        fs::write(dir.join("subclasses"), "application/x-otro application/json\napplication/json text/plain\n").unwrap();
+        fs::write(dir.join("aliases"), "image/jpg image/jpeg\n").unwrap();
+        let globs = |kinds: &[&str]| globs_in(std::slice::from_ref(&dir), &kinds.iter().map(|k| k.to_string()).collect::<Vec<_>>());
+        assert_eq!(globs(&["image/*"]).unwrap(), ["*.png", "*.jpg"]);
+        assert_eq!(globs(&["image/jpg"]).unwrap(), ["*.jpg"]);
+        assert_eq!(globs(&["text/plain"]).unwrap(), ["*.txt", "*.css", "*.json", "*.otro"]);
+        assert_eq!(globs(&["application/json"]).unwrap(), ["*.json", "*.otro"]);
+        assert_eq!(globs(&["image/png", "*/*"]), None);
+        assert!(globs(&["no/existe"]).unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn program(exec: &str) -> Program {
         Program { id: "x.desktop".into(), name: "Mi app".into(), icon: String::new(), exec: exec.into(), terminal: false, file: "/x.desktop".into() }

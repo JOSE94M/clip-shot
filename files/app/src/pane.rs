@@ -2,10 +2,11 @@
 
 use crate::{
     Waker,
-    folder::{self, By, Entry, Message},
+    folder::{self, By, Entry, Kind, Message},
     net,
     view::Layout,
     watch::{Watch, Watcher},
+    window::Keep,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -20,6 +21,7 @@ use ui_kit::egui::Key;
 
 /// Filas que salta Av Pág.
 const PAGE: usize = 12;
+const EMPTY: &str = "Esta carpeta está vacía.";
 
 /// Cómo se enseña cualquier carpeta.
 #[derive(Clone, Copy, PartialEq)]
@@ -53,6 +55,8 @@ pub struct Pane {
     pub found: bool,
     /// Es de red: puede no contestar, y no avisa de los cambios.
     pub remote: bool,
+    /// Si solo se enseña una parte, cuál.
+    keep: Option<Arc<Keep>>,
     /// Qué decir si no hay nada.
     pub empty: &'static str,
     /// Hay que desplazarse hasta lo elegido.
@@ -98,7 +102,8 @@ impl Pane {
             anchor: None,
             awaited: vec![],
             found: false,
-            empty: "Esta carpeta está vacía.",
+            keep: None,
+            empty: EMPTY,
             reveal: false,
             disk: (0, 0),
             across: 1,
@@ -110,11 +115,21 @@ impl Pane {
         }
     }
 
+    /// Enseña solo lo que diga `keep`. Lo que deja de verse deja de estar elegido.
+    pub fn limit(&mut self, keep: &Option<Arc<Keep>>, order: Order) {
+        if self.keep != *keep {
+            self.keep.clone_from(keep);
+            self.empty = keep.as_ref().map_or(EMPTY, |k| k.empty());
+            self.sort(order);
+        }
+    }
+
     pub fn sort(&mut self, o: Order) {
         if self.found {
             return;
         }
-        let seen = |e: &Entry| o.hidden || !e.hidden;
+        let keep = |e: &Entry| self.keep.as_ref().is_none_or(|k| k.keeps(&e.name, e.kind == Kind::Folder));
+        let seen = |e: &Entry| (o.hidden || !e.hidden) && keep(e);
         let big = |e: &Entry| o.tiles && e.kind.is_media();
         self.media = folder::order(&self.entries, o.by, o.descending, |e| seen(e) && big(e));
         self.rows = folder::order(&self.entries, o.by, o.descending, |e| seen(e) && !big(e));

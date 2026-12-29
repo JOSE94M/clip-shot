@@ -49,5 +49,7 @@ package_files-rs() {
     optdepends=("7zip: comprimir y extraer zip y 7z" "unrar: extraer rar" "pigz: comprimir más rápido"
         "poppler: miniaturas de PDF" "ffmpeg: miniaturas de vídeo" "udisks2: discos USB" "gvfs: carpetas de red")
     _install files-rs
-    install -Dm644 "$_root/packaging/files-rs.service" "$pkgdir/usr/lib/systemd/user/files-rs.service"
+    install -Dm644 -t "$pkgdir/usr/lib/systemd/user" "$_root"/packaging/files-rs{,-portal}.service
+    install -Dm644 "$_root/packaging/files-rs.portal" "$pkgdir/usr/share/xdg-desktop-portal/portals/files-rs.portal"
+    install -Dm644 -t "$pkgdir/usr/share/dbus-1/services" "$_root/packaging/org.freedesktop.impl.portal.desktop.files_rs.service"
 }

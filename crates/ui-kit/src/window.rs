@@ -57,6 +57,7 @@ use wayland_protocols::{
             zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
             zxdg_toplevel_decoration_v1::{self, ZxdgToplevelDecorationV1},
         },
+        foreign::zv2::client::{zxdg_imported_v2::ZxdgImportedV2, zxdg_importer_v2::ZxdgImporterV2},
         shell::client::{
             xdg_surface::{self, XdgSurface},
             xdg_toplevel::{self, XdgToplevel},
@@ -119,6 +120,11 @@ pub trait App {
     }
     /// Hasta dónde se puede encoger una `Toplevel`. De fábrica, nada.
     fn min_size(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// La ventana de otra aplicación de la que depende una `Toplevel`, por el
+    /// nombre que le dio `xdg-foreign`: queda delante de ella.
+    fn parent(&self) -> Option<&str> {
         None
     }
     /// Posición de una ventana `Floating`, en puntos.
@@ -249,6 +255,11 @@ pub fn run(app: &mut dyn App, placement: Placement, cancel: Option<BorrowedFd>) 
                         let d = deco.get_toplevel_decoration(&top, &qh, ());
                         d.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
                         decoration = Some(d);
+                    }
+                    if let Some(parent) = app.parent()
+                        && let Ok(importer) = globals.bind::<ZxdgImporterV2, _, _>(&qh, 1..=1, ())
+                    {
+                        importer.import_toplevel(parent.into(), &qh, ()).set_parent_of(&surface);
                     }
                 }
                 Placement::Floating { width, height, .. } => size = (*width, *height),
@@ -1120,6 +1131,8 @@ delegate_noop!(State: WpViewport);
 delegate_noop!(State: ZwlrLayerShellV1);
 delegate_noop!(State: ZxdgDecorationManagerV1);
 delegate_noop!(State: ignore ZxdgToplevelDecorationV1);
+delegate_noop!(State: ZxdgImporterV2);
+delegate_noop!(State: ignore ZxdgImportedV2);
 
 delegate_noop!(State: InhibitManager);
 delegate_noop!(State: ignore Inhibitor);

@@ -63,6 +63,8 @@ Los avisos suenan aunque la ventana esté cerrada: los lanza systemd con `clock-
 
 `files-rs` abre la carpeta personal y `files-rs RUTA…` lo que se le diga, una pestaña por carpeta. Instalarlo no cambia quién abre las carpetas: eso se elige en Ajustes → Sistema o con `files-rs default on`, que también atiende «Mostrar en la carpeta» de otros programas desde la siguiente sesión. `files-rs default off` lo deja como estaba. Si se desinstala, las abre otra vez el de antes.
 
+También puede ser la ventana de «Abrir», «Subir» y «Guardar como» de las demás aplicaciones: se enciende en Ajustes → Sistema, o con `files-rs chooser on`, y `files-rs chooser off` vuelve a la del escritorio. Hace falta el paquete, porque el escritorio solo conoce las que instala uno. Vale para lo que la pide al sistema (navegadores, Flatpak y muchas otras); los programas que traen su propia ventana siguen con ella.
+
 Comprimir y extraer, las miniaturas de PDF y vídeo, los USB y las carpetas de red usan programas del sistema (7zip, poppler, ffmpeg, udisks2, GVfs). Si falta uno, lo demás funciona igual. No comprime ni extrae con contraseña.
 
 Ctrl y la rueda, o Ctrl y `+` o `-`, cambian el tamaño de los archivos entre el 80 y el 300 %, y Ctrl+0 vuelve al normal. Se recuerda para la próxima vez y también está en Ajustes → Vista.
@@ -93,7 +95,7 @@ El demonio de clip-rs no tiene interfaz: el proceso que lanza el atajo dibuja la
 - No hay versión X11.
 - GNOME no permite gestores de portapapeles externos en Wayland: clip-rs no funciona ahí.
 - Elegir el atajo desde la app solo funciona en COSMIC: edita `~/.config/cosmic/com.system76.CosmicSettings.Shortcuts/v1/custom` y guarda la versión anterior en `com.system76.CosmicSettings.Shortcuts/custom.bak`, fuera de `v1`.
-- clock-rs necesita systemd, y files-rs solo para «Mostrar en la carpeta».
+- clock-rs necesita systemd, y files-rs solo para «Mostrar en la carpeta» y para elegir los archivos de otras aplicaciones.
 - La selección se limita a un monitor. `shot-rs window` solo funciona en COSMIC.
 
 ## Pruebas

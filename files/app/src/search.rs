@@ -2,7 +2,7 @@
 //! discos del equipo. Los nombres se leen al abrir la búsqueda, en otro hilo, y
 //! se sueltan al cerrarla.
 
-use crate::{Waker, folder::{Entry, Kind}, net, pane::Pane, places};
+use crate::{Waker, folder::{Entry, Kind}, net, pane::Pane, places, window::Keep};
 use files_index::{Found, Index, Options};
 use std::{
     fs,
@@ -38,6 +38,8 @@ pub struct Query {
     pub regex: bool,
     /// Posición en `FILTERS`.
     pub filter: Option<usize>,
+    /// Lo que deja ver la aplicación para la que se elige.
+    pub keep: Option<Arc<Keep>>,
 }
 
 impl Query {
@@ -48,7 +50,7 @@ impl Query {
     fn run(&self, index: &Index) -> Result<Found, &'static str> {
         let keep = |name: &str, is_dir: bool| {
             let kind = || if is_dir { Kind::Folder } else { Kind::of(name) };
-            self.filter.is_none_or(|i| FILTERS[i].1.contains(&kind()))
+            self.filter.is_none_or(|i| FILTERS[i].1.contains(&kind())) && self.keep.as_ref().is_none_or(|k| k.keeps(name, is_dir))
         };
         if !self.regex || self.text.trim().is_empty() {
             return Ok(index.find_only(&self.text, keep, MOST));
