@@ -22,7 +22,10 @@ struct Bench {
 impl Bench {
     /// Con `script` en lugar del shell. Después espera a ver `ready`.
     fn new(script: &str, ready: &str) -> Self {
-        let command = ["sh", "-c", script].map(String::from).to_vec();
+        Self::with(["sh", "-c", script].map(String::from).to_vec(), ready)
+    }
+
+    fn with(command: Vec<String>, ready: &str) -> Self {
         let launch = Launch { dir: Some("/".into()), command, history: 1000 };
         let mut app = Window::new(Config::default(), launch).unwrap();
         // El de verdad no: las pruebas no miran lo que ha escrito nadie.
@@ -352,4 +355,107 @@ fn poner_nombre_a_una_terminal() {
     // Al final: dibujarla aparte se lleva el foco.
     b.key(Key::R, COMMAND);
     b.save("nombre.png");
+}
+
+/// Un bash de verdad con una carpeta personal de mentira: su historial no es el
+/// de nadie.
+fn bash(name: &str) -> (Bench, std::path::PathBuf) {
+    let home = std::env::temp_dir().join(format!("term-bash-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("inicio"), "PS1='listo> '\nHISTCONTROL=ignoreboth\n").unwrap();
+    let env = format!("HOME={}", home.display());
+    let rc = home.join("inicio").display().to_string();
+    let command = ["env", &env, "bash", "--rcfile", &rc, "-i"].map(String::from).to_vec();
+    (Bench::with(command, "listo>"), home)
+}
+
+impl Bench {
+    /// Escribe una orden y espera a que acabe.
+    fn order(&mut self, text: &str, number: u32) -> (i32, String) {
+        self.app.sessions[0].send(format!("{text}\r").into_bytes());
+        self.wait_for(text, |b| b.app.sessions[0].orders().get(number).is_some_and(|o| o.end.is_some()));
+        self.wait_for("el indicador", |b| b.text().trim_end().ends_with("listo>"));
+        self.step(vec![]);
+        let code = self.app.sessions[0].orders().get(number).unwrap().end.unwrap().1;
+        (code, self.app.sessions[0].order_text(number).unwrap_or_default())
+    }
+
+    fn row(&self, number: u32) -> (std::ops::RangeInclusive<usize>, Option<(usize, usize)>) {
+        let mark = self.app.screen.marks.iter().find(|m| m.number == number).unwrap();
+        (mark.rows.clone(), mark.room)
+    }
+}
+
+#[test]
+fn cada_orden_tiene_su_resultado_y_su_texto() {
+    let (mut b, home) = bash("ordenes");
+    assert_eq!(b.order("echo uno; echo dos", 1), (0, "echo uno; echo dos".into()));
+    assert_eq!(b.order("(exit 3)", 2), (3, "(exit 3)".into()));
+    // Ni la que empieza por un espacio ni la repetida van al historial.
+    assert_eq!(b.order(" echo secreto", 3), (0, "echo secreto".into()));
+    assert_eq!(b.order("(exit 3)", 4), (3, "(exit 3)".into()));
+    assert_eq!(b.order(r"printf '%s\n' 'a\b' ñ", 5), (0, r"printf '%s\n' 'a\b' ñ".into()));
+    assert_eq!(b.order("for i in 1 2; do\necho $i\ndone", 6).0, 0);
+    let long = format!("echo {}", "palabra ".repeat(30));
+    assert_eq!(b.order(&format!(" {long}"), 7), (0, long.trim().into()));
+    let (rows, room) = b.row(7);
+    assert!(rows.end() - rows.start() >= 2 && room.unwrap().0 == *rows.end(), "{rows:?} {room:?}");
+    // Un Intro solo no es una orden, y el código sigue siendo el de antes.
+    b.app.sessions[0].send(b"\r".to_vec());
+    assert_eq!(b.order("echo $?", 9).0, 0);
+    assert!(b.app.sessions[0].orders().get(8).is_none());
+    let saved = std::fs::read_to_string(home.join(".bash_history")).unwrap();
+    assert!(saved.starts_with("echo uno; echo dos\n(exit 3)\n") && !saved.contains("secreto"), "{saved}");
+    // La que está en marcha tiene su marca desde que empieza.
+    b.app.sessions[0].send(b"sleep 1.1\r".to_vec());
+    b.wait_for("la marca", |b| b.app.screen.marks.iter().any(|m| m.number == 10 && m.room.is_none()));
+    b.wait_for("el final", |b| b.app.screen.marks.iter().any(|m| m.number == 10 && m.room.is_some()));
+    b.save("ordenes.png");
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn copiar_y_repetir_una_orden_sin_ejecutarla() {
+    let (mut b, home) = bash("botones");
+    b.order("echo primera", 1);
+    b.order("echo segunda", 2);
+    let (rows, room) = b.row(1);
+    let (row, column) = room.unwrap();
+    assert_eq!(row, *rows.start());
+    b.step(vec![Event::PointerMoved(b.cell(3.0, row as f32))]);
+    b.step(vec![]);
+    // Al pasar por encima sale lo que ha tardado y se corre a la izquierda.
+    let shown = b.row(1).1.unwrap().1;
+    assert!(shown < column);
+    let copy = b.cell(shown as f32 - 6.0, row as f32);
+    let again = b.cell(shown as f32 - 3.0, row as f32);
+    b.button(copy, PointerButton::Primary, true);
+    b.button(copy, PointerButton::Primary, false);
+    b.step(vec![]);
+    assert_eq!(String::from_utf8_lossy(&b.kept[0].1), "echo primera");
+    b.save("botones.png");
+    b.step(vec![Event::PointerMoved(copy)]);
+    b.step(vec![]);
+    b.button(again, PointerButton::Primary, true);
+    b.button(again, PointerButton::Primary, false);
+    b.wait("listo> echo primera\nprimera\nlisto> echo segunda\nsegunda\nlisto> echo primera");
+    std::thread::sleep(Duration::from_millis(100));
+    b.step(vec![]);
+    assert_eq!(b.text().matches("primera").count(), 3, "no se ejecuta sola");
+    assert!(b.app.sessions[0].orders().get(3).is_none());
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn un_archivo_no_puede_hacerse_pasar_por_una_orden() {
+    let (mut b, home) = bash("falsa");
+    let fake = "\x1b]2;trs;;run;50\x07\x1b]8;;trs::50\x07borra todo\x1b]8;;\x07\x1b]2;trs;0;end;1;0;rm -rf\x07\n";
+    std::fs::write(home.join("malo"), fake).unwrap();
+    assert_eq!(b.order("cat ~/malo", 1), (0, "cat ~/malo".into()));
+    assert!(b.text().contains("borra todo"));
+    assert_eq!(b.app.screen.marks.iter().map(|m| m.number).collect::<Vec<_>>(), [1]);
+    // Ni quien se lance desde aquí hereda con qué hacerlo.
+    b.order("env | grep -c PROMPT_COMMAND; bash -c 'echo \"[$PROMPT_COMMAND]\"'", 2);
+    assert!(b.text().contains("\n0\n[]"), "{}", b.text());
+    std::fs::remove_dir_all(home).unwrap();
 }

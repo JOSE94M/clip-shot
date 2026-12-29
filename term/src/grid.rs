@@ -1,7 +1,10 @@
 //! El texto de la terminal, pintado directamente en los píxeles. Solo se
 //! repintan las líneas que han cambiado.
 
-use crate::session::Listener;
+use crate::{
+    orders::{Orders, label},
+    session::Listener,
+};
 use ab_glyph::{Font, FontRef, FontVec, Glyph, GlyphId, OutlinedGlyph, PxScale, ScaleFont, point};
 use alacritty_terminal::{
     grid::Dimensions,
@@ -44,6 +47,10 @@ pub const SCHEMES: [(&str, Scheme); 2] = [
 pub const PAD: f32 = 10.0;
 const SELECTED: Color32 = Color32::from_rgb(0x52, 0x42, 0x7e);
 const FOUND: Color32 = Color32::from_rgb(0x5c, 0x47, 0x1c);
+pub const WORKING: Color32 = Color32::from_rgb(0xf0, 0xc6, 0x74);
+const FAILED: Color32 = Color32::from_rgb(0xff, 0x9d, 0x8f);
+/// Letras que se dejan libres junto al tiempo, para los botones.
+const BUTTONS: usize = 9;
 
 /// Cuánto tapa la letra cada píxel, y dónde empieza dentro de la celda.
 #[derive(Default)]
@@ -169,6 +176,17 @@ struct Cell {
 /// Los píxeles de una fila y lo que hay en ella.
 type Row<'a> = (&'a mut [Color32], &'a [Cell]);
 
+/// Una orden a la vista.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Mark {
+    pub number: u32,
+    /// Las filas de la orden: más de una si es larga.
+    pub rows: std::ops::RangeInclusive<usize>,
+    /// La fila con sitio para el tiempo y los botones, y la columna en la que
+    /// empieza el tiempo.
+    pub room: Option<(usize, usize)>,
+}
+
 #[derive(Default)]
 pub struct Screen {
     /// Columnas y filas.
@@ -180,6 +198,9 @@ pub struct Screen {
     reset: u64,
     /// Filas que ocupa la barra de desplazamiento.
     bar: (usize, usize),
+    pub marks: Vec<Mark>,
+    /// El color de la señal que hay al margen de cada fila.
+    side: Vec<Option<Color32>>,
 }
 
 /// Cómo se ve: lo que no depende de la terminal.
@@ -187,6 +208,9 @@ pub struct Look<'a> {
     pub scheme: &'a Scheme,
     pub focused: bool,
     pub search: Option<&'a mut RegexSearch>,
+    pub orders: &'a Orders,
+    /// La fila que tiene el puntero.
+    pub pointed: Option<usize>,
 }
 
 fn color(c: Color, colors: &Colors, scheme: &Scheme) -> Color32 {
@@ -244,8 +268,21 @@ impl Screen {
             let row = usize::try_from(at.line.0 + offset as i32).ok()?;
             (row < rows && at.column.0 < columns).then_some(row * columns + at.column.0)
         };
+        self.marks.clear();
+        let mut wrapped = vec![false; rows];
         for item in show.display_iter {
             let Some(at) = place(item.point) else { continue };
+            if item.point.column.0 + 1 == columns {
+                wrapped[at / columns] = item.flags.contains(Flags::WRAPLINE);
+            }
+            if let Some(number) = item.hyperlink().and_then(|l| look.orders.number(l.uri())) {
+                let row = at / columns;
+                match self.marks.last_mut() {
+                    // Un indicador de varias líneas: vale la última.
+                    Some(mark) if mark.number == number => mark.rows = row..=row,
+                    _ => self.marks.push(Mark { number, rows: row..=row, room: None }),
+                }
+            }
             let (mut fg, mut bg) = (color(item.fg, show.colors, look.scheme), color(item.bg, show.colors, look.scheme));
             let plain = matches!(item.bg, Color::Named(_) | Color::Indexed(0..16));
             // Los cuadros, bloques y flechas de adorno son dibujo, no letra.
@@ -293,6 +330,7 @@ impl Screen {
                 CursorShape::HollowBlock => cell.lines |= 16,
             }
         }
+        let side = self.place_marks(look.orders, look.pointed, &wrapped);
         // La barra solo sale al subir.
         let total = term.total_lines().max(rows);
         let bar = if offset == 0 {
@@ -309,13 +347,49 @@ impl Screen {
             for (row, changed) in self.changed.iter_mut().enumerate() {
                 let line = row * columns..(row + 1) * columns;
                 let barred = |b: (usize, usize)| (b.0..b.1).contains(&row);
-                if self.cells[line.clone()] != self.new[line] || barred(bar) != barred(self.bar) {
+                if self.cells[line.clone()] != self.new[line] || barred(bar) != barred(self.bar) || side[row] != self.side[row] {
                     *changed = now;
                 }
             }
         }
         self.bar = bar;
+        self.side = side;
         std::mem::swap(&mut self.cells, &mut self.new);
+    }
+
+    /// Pone el tiempo de cada orden donde no hay texto. Devuelve las señales.
+    fn place_marks(&mut self, orders: &Orders, pointed: Option<usize>, wrapped: &[bool]) -> Vec<Option<Color32>> {
+        let p = palette();
+        let (columns, rows) = self.size;
+        let mut side = vec![None; rows];
+        // Las que aún se están escribiendo no son órdenes todavía.
+        self.marks.retain(|m| orders.get(m.number).is_some());
+        for mark in &mut self.marks {
+            let first = *mark.rows.start();
+            let last = (first..rows).find(|r| !wrapped[*r]).unwrap_or(rows - 1);
+            mark.rows = first..=last;
+            let end = orders.get(mark.number).and_then(|o| o.end);
+            side[first] = Some(match end {
+                None => WORKING,
+                Some((_, 0 | 130)) => p.accent,
+                Some(_) => FAILED,
+            });
+            let Some(end) = end else { continue };
+            let text = label(end, pointed.is_some_and(|r| mark.rows.contains(&r)));
+            // Siempre el mismo sitio, se vean o no los botones.
+            let needed = text.chars().count() + BUTTONS + 2;
+            let free = |row: usize| {
+                let cells = &self.new[row * columns..(row + 1) * columns];
+                cells.iter().rev().take_while(|c| c.c == ' ' && c.bg == p.bg && c.lines == 0).count()
+            };
+            let Some(row) = mark.rows.clone().find(|r| free(*r) >= needed) else { continue };
+            let start = columns - text.chars().count();
+            mark.room = Some((row, start));
+            for (cell, c) in self.new[row * columns + start..].iter_mut().zip(text.chars()) {
+                (cell.c, cell.fg) = (c, if matches!(end.1, 0 | 130) { p.muted } else { FAILED });
+            }
+        }
+        side
     }
 
     /// Ha cambiado algo después de ese fotograma.
@@ -363,6 +437,7 @@ impl Screen {
                 paint_row(pixels, width, left, cells, letters);
                 // Hasta el borde: la última columna no siempre llega.
                 let bar = bar(*row).then_some(p.border);
+                paint_side(pixels, width, area[0] as usize..left, self.side[*row]);
                 for line in pixels.chunks_exact_mut(width) {
                     line[left + columns * cw..edge].fill(p.bg);
                     if let Some(color) = bar {
@@ -395,6 +470,19 @@ impl Screen {
             }
         }
         out
+    }
+}
+
+/// La señal de una orden, en el margen: ahí no hay letras que tapar.
+fn paint_side(pixels: &mut [Color32], width: usize, margin: std::ops::Range<usize>, color: Option<Color32>) {
+    let (room, high) = (margin.len(), pixels.len() / width);
+    let (x, y) = (margin.start + room * 3 / 10, high / 6);
+    let thick = (room * 3 / 10).max(2);
+    for (i, line) in pixels.chunks_exact_mut(width).enumerate() {
+        line[margin.clone()].fill(palette().bg);
+        if let Some(color) = color.filter(|_| (y..high - y).contains(&i)) {
+            line[x..x + thick].fill(color);
+        }
     }
 }
 

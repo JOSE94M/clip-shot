@@ -5,6 +5,7 @@
 mod grid;
 mod history;
 mod keys;
+mod orders;
 mod session;
 mod settings;
 #[cfg(test)]

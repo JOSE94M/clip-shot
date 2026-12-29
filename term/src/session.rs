@@ -1,5 +1,6 @@
 //! Una terminal abierta: su programa, su pantalla y qué está haciendo.
 
+use crate::orders::Orders;
 use alacritty_terminal::{
     event::{Event, EventListener, WindowSize},
     event_loop::{EventLoop, EventLoopSender, Msg},
@@ -7,7 +8,7 @@ use alacritty_terminal::{
     index::{Boundary, Direction, Side},
     selection::{Selection, SelectionType},
     sync::FairMutex,
-    term::{Config, Term, TermMode, search::RegexSearch, test::TermSize},
+    term::{Config, Term, TermMode, cell::Cell, search::RegexSearch, test::TermSize},
     tty,
     vte::ansi::Rgb,
 };
@@ -18,7 +19,7 @@ use std::{
     fs::{self, File},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{Receiver, Sender, channel},
     },
@@ -52,6 +53,7 @@ pub struct Listener {
     ended: Arc<AtomicBool>,
     asked: Sender<Asked>,
     pty: Arc<OnceLock<EventLoopSender>>,
+    orders: Arc<Mutex<Orders>>,
 }
 
 impl EventListener for Listener {
@@ -68,6 +70,13 @@ impl EventListener for Listener {
                 // Con un aviso sin atender basta: la ventana lo leerá todo.
                 if !self.fresh.swap(true, Relaxed) {
                     wake(&self.waker);
+                }
+                return;
+            }
+            // Detrás viene siempre el indicador o lo que escriba la orden.
+            Event::Title(title) => {
+                if let Ok(mut orders) = self.orders.lock() {
+                    orders.told(&title);
                 }
                 return;
             }
@@ -119,13 +128,10 @@ pub fn term_config(history: usize) -> Config {
 
 impl Session {
     pub fn start(id: u64, launch: &Launch, size: WindowSize, waker: Wake) -> Result<Self> {
-        // Que bash apunte cada orden al acabarla y no al cerrar: así sale en el
-        // panel del historial y en las demás terminales.
-        let prompt = match std::env::var("PROMPT_COMMAND") {
-            Ok(own) if !own.trim().is_empty() && !own.contains("history -a") => format!("{own}\nhistory -a"),
-            Ok(own) if !own.trim().is_empty() => own,
-            _ => "history -a".into(),
-        };
+        // Bash apunta cada orden al acabarla y no al cerrar, para que salga en el
+        // panel del historial, y dice cuándo empieza y acaba.
+        let orders = Orders::new();
+        let prompt = orders.prompt_command(&std::env::var("PROMPT_COMMAND").unwrap_or_default());
         let env = [
             ("TERM", "xterm-256color"),
             ("COLORTERM", "truecolor"),
@@ -141,8 +147,14 @@ impl Session {
         let pty = tty::new(&options, size, id).context("no se ha podido abrir la terminal")?;
         let (master, child) = (pty.file().try_clone()?, pty.child().id());
         let (tx, asked) = channel();
-        let listener =
-            Listener { waker, fresh: Default::default(), ended: Default::default(), asked: tx, pty: Default::default() };
+        let listener = Listener {
+            waker,
+            fresh: Default::default(),
+            ended: Default::default(),
+            asked: tx,
+            pty: Default::default(),
+            orders: Arc::new(Mutex::new(orders)),
+        };
         let cells = TermSize::new(size.num_cols as usize, size.num_lines as usize);
         let term = Arc::new(FairMutex::new(Term::new(term_config(launch.history), &cells, listener.clone())));
         let events = EventLoop::new(term.clone(), listener.clone(), pty, true, false)?;
@@ -302,6 +314,25 @@ impl Session {
             Some(name) => name.to_string_lossy().into_owned(),
             None => "/".into(),
         }
+    }
+
+    pub fn orders(&self) -> MutexGuard<'_, Orders> {
+        self.listener.orders.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lo que se escribió en una orden que está a la vista.
+    pub fn order_text(&self, number: u32) -> Option<String> {
+        if let Some(order) = self.orders().get(number).filter(|o| !o.text.is_empty()) {
+            return Some(order.text.clone());
+        }
+        // Las repetidas y las que empiezan por un espacio no van al historial.
+        let term = self.term.lock();
+        let orders = self.orders();
+        let is = |c: &Cell| c.hyperlink().is_some_and(|l| orders.number(l.uri()) == Some(number));
+        let prompt = term.grid().display_iter().filter(|i| is(i.cell)).last()?.point;
+        let start = prompt.add(&*term, Boundary::Grid, 1);
+        let text = term.bounds_to_string(start, term.line_search_right(start));
+        Some(text.trim().to_string()).filter(|t| !t.is_empty())
     }
 
     pub fn selected(&self) -> Option<String> {

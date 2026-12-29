@@ -86,6 +86,8 @@ El ojo de la barra o Ctrl+H enseñan y esconden los archivos ocultos, también a
 
 Pregunta antes de cerrar algo en marcha y antes de pegar varias líneas que se ejecutarían solas. Ctrl+V se puede dejar para los programas en Ajustes → Uso. Los emojis salen en un color.
 
+Con bash, cada orden lleva una señal al margen (en marcha, bien o con error) y, a la derecha, el código de error y lo que ha tardado si pasa de un segundo. Al pasar el ratón por su línea salen el tiempo exacto y dos botones: copiarla y ponerla otra vez en la línea, sin ejecutarla. No toca `~/.bashrc`; dentro de `ssh` o de otro shell no hay señales.
+
 El historial es el de bash (`~/.bash_history`), sin repetir y aunque haya erratas en lo que se busca. Cada orden se apunta al acabar, no al cerrar la terminal. Con la configuración de Ubuntu, las que empiezan por un espacio no se guardan.
 
 ## Cómo está hecho

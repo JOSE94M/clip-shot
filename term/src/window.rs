@@ -1,7 +1,7 @@
 //! La ventana: la lista de terminales, el texto y lo que se pregunta.
 
 use crate::{
-    grid::{self, Letters, Look, PAD, SCHEMES, Screen},
+    grid::{self, Letters, Look, PAD, SCHEMES, Screen, WORKING},
     history::History,
     keys,
     session::{Asked, Launch, Session, literal, term_config},
@@ -62,7 +62,17 @@ const BUSY: Icon = &[&[
     (0.1, 0.5), (0.16, 0.28), (0.3, 0.14),
 ]];
 const PROMPT: Icon = &[&[(0.15, 0.2), (0.45, 0.5), (0.15, 0.8)], &[(0.55, 0.8), (0.9, 0.8)]];
-const WORKING: Color32 = Color32::from_rgb(0xf0, 0xc6, 0x74);
+const COPY: Icon = &[
+    &[(0.34, 0.34), (0.94, 0.34), (0.94, 0.94), (0.34, 0.94), (0.34, 0.34)],
+    &[(0.2, 0.66), (0.06, 0.66), (0.06, 0.06), (0.66, 0.06), (0.66, 0.2)],
+];
+const AGAIN: Icon = &[
+    &[
+        (0.84, 0.34), (0.68, 0.16), (0.46, 0.1), (0.25, 0.18), (0.11, 0.36), (0.1, 0.58), (0.2, 0.78), (0.4, 0.9),
+        (0.62, 0.89), (0.8, 0.77), (0.89, 0.6),
+    ],
+    &[(0.88, 0.08), (0.86, 0.36), (0.58, 0.34)],
+];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
@@ -140,6 +150,11 @@ pub struct Window {
     /// Botón pulsado que se le está contando al programa, y la última celda.
     told: Option<(u8, (usize, usize))>,
     pointer: Pos2,
+    /// La fila del texto que tiene el puntero.
+    pointed: Option<usize>,
+    /// Los botones de esa orden, y cuándo se copió la última.
+    buttons: Option<Rect>,
+    copied: Option<(u32, Instant)>,
     /// Lo que falta de rueda para otra línea.
     wheel: f32,
     message: Option<String>,
@@ -173,6 +188,9 @@ impl Window {
             press: (Instant::now(), Point::default(), 0, false),
             told: None,
             pointer: Pos2::ZERO,
+            pointed: None,
+            buttons: None,
+            copied: None,
             wheel: 0.0,
             message: None,
             quit: false,
@@ -379,7 +397,7 @@ impl Window {
             self.press.3 &= button != PointerButton::Primary;
             return;
         }
-        if !inside {
+        if !inside || self.buttons.is_some_and(|b| b.contains(self.pointer)) {
             return;
         }
         self.commands.typing = false;
@@ -666,6 +684,57 @@ impl Window {
         }
     }
 
+    /// Al pasar por una orden, copiarla o volver a ponerla en la línea. Van
+    /// junto al tiempo, donde no hay texto.
+    fn order_buttons(&mut self, ui: &mut egui::Ui, over: bool) {
+        let buttons = self.buttons.take();
+        // Los botones están encima del texto y también cuentan.
+        let over = over || ui.input(|i| i.pointer.hover_pos()).is_some_and(|at| buttons.is_some_and(|b| b.contains(at)));
+        let pointed = (over && self.dialog.is_none() && !self.press.3).then(|| self.cell_at(self.pointer).0.1);
+        if pointed != self.pointed {
+            self.pointed = pointed;
+            // Al pasar por encima, el tiempo puede ocupar otro sitio.
+            ui.ctx().request_repaint();
+        }
+        let (Some(row), Some(letters)) = (pointed, &self.letters) else { return };
+        let Some(mark) = self.screen.marks.iter().find(|m| m.rows.contains(&row)) else { return };
+        let (number, Some((row, column))) = (mark.number, mark.room) else { return };
+        let p = palette();
+        let cell = vec2(letters.cell.0 as f32, letters.cell.1 as f32) / letters.made.2;
+        let size = vec2(cell.x * 3.5, cell.y);
+        let end = self.area.min + vec2(PAD + (column as f32 - 1.0) * cell.x, row as f32 * cell.y);
+        // Con algo en marcha, lo que se pegue sería para ese programa.
+        let idle = self.session().running.is_none();
+        let copied = self.copied.filter(|(n, at)| *n == number && at.elapsed().as_millis() < 1200);
+        let (mut text, mut x) = (None, end.x);
+        let buttons = [(AGAIN, "Ponerla otra vez en la línea, sin ejecutarla", idle), (COPY, "Copiar la orden", true)];
+        for (icon, what, _) in buttons.into_iter().filter(|b| b.2) {
+            let r = Rect::from_min_size(pos2(x - size.x, end.y), size);
+            x -= size.x;
+            let response = ui.interact(r, Id::unique(what), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            if response.hovered() {
+                ui.painter().rect_filled(r, 5.0, p.card);
+            }
+            let icon = if what.starts_with("Copiar") && copied.is_some() { CHECK } else { icon };
+            let color = if response.hovered() { p.text } else { p.muted };
+            let side = (cell.y * 0.7).min(14.0);
+            icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(side, side)), icon, color);
+            if response.on_hover_text(what).clicked() {
+                text = self.session().order_text(number).map(|t| (t, what.starts_with("Copiar")));
+            }
+        }
+        self.buttons = Some(Rect::from_min_max(pos2(x, end.y), pos2(end.x, end.y + size.y)));
+        match text {
+            Some((text, true)) => {
+                self.copied = Some((number, Instant::now()));
+                ui.ctx().request_repaint_after(Duration::from_millis(1250));
+                self.copy(text);
+            }
+            Some((text, false)) => self.paste(text),
+            None => {}
+        }
+    }
+
     /// Las órdenes de antes: al pinchar una se pega, y ejecutarla es cosa de
     /// quien la lee.
     fn commands_panel(&mut self, ui: &mut egui::Ui, area: Rect) {
@@ -873,12 +942,18 @@ impl App for Window {
                 session.resize(size);
             }
             session.take_fresh();
+            // En este orden: así los coge también quien lee del programa.
+            let term = session.term.lock();
+            let orders = session.orders();
             let look = Look {
                 scheme: &SCHEMES[self.config.scheme].1,
                 focused: self.focused && self.dialog.is_none() && self.rename.is_none() && !self.commands.typing,
                 search: self.find.as_mut().and_then(|f| f.regex.as_mut()),
+                orders: &orders,
+                pointed: self.pointed,
             };
-            self.screen.collect(&session.term.lock(), look, now);
+            self.screen.collect(&term, look, now);
+            drop((orders, term));
             // Donde no cabe ni una fila no se pinta.
             ready = room.1 >= ch && room.0 >= 2 * pad + 2 * cw;
         }
@@ -958,6 +1033,7 @@ impl App for Window {
             self.show_settings(ui, self.area);
         } else {
             self.drag_select(ui.ctx());
+            self.order_buttons(ui, text.contains_pointer());
             let program = self.session().mode().intersects(TermMode::MOUSE_MODE) && !ui.input(|i| i.modifiers.shift);
             if text.contains_pointer() && self.dialog.is_none() && !program {
                 ui.ctx().set_cursor_icon(CursorIcon::Text);
