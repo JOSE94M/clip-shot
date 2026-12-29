@@ -16,6 +16,7 @@ use std::{
         Arc, Condvar, Mutex,
         mpsc::{Receiver, channel},
     },
+    time::{Duration, Instant},
 };
 use ui_kit::egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
 
@@ -25,9 +26,14 @@ const MEMORY: usize = 24 << 20;
 const SIZES: [(&str, u32); 4] = [("normal", 128), ("large", 256), ("x-large", 512), ("xx-large", 1024)];
 /// Las que se crean si no hay ninguna que sirva: la primera que llegue al hueco.
 const MADE: [(&str, u32); 2] = [SIZES[1], SIZES[2]];
-const WORKERS: usize = 4;
+/// Uno por núcleo de verdad, que suelen ser la mitad, sin acaparar el equipo.
+const WORKERS: std::ops::RangeInclusive<usize> = 4..=8;
 /// Con la red caída se quedan esperando: que sobren para los discos.
 const REMOTE: usize = 2;
+/// Las que hace otro programa, que gasta mucha más memoria.
+const OUTSIDE: usize = 4;
+/// Lo que se tarda como mucho en recogerlas en cada fotograma.
+const COLLECT: Duration = Duration::from_millis(2);
 /// Las que pasen de aquí se decodifican de una en una, para no llenar la memoria.
 const BIG: u64 = 12_000_000;
 const HUGE: u64 = 100_000_000;
@@ -48,13 +54,21 @@ struct Queue {
     jobs: Vec<Job>,
     running: HashSet<PathBuf>,
     remote: usize,
+    outside: usize,
+}
+
+impl Job {
+    fn outside(&self) -> bool {
+        is(&self.path, Kind::Pdf) || is(&self.path, Kind::Video)
+    }
 }
 
 impl Queue {
     fn next(&mut self) -> Option<Job> {
-        let i = self.jobs.iter().rposition(|j| !j.remote || self.remote < REMOTE)?;
+        let i = self.jobs.iter().rposition(|j| (!j.remote || self.remote < REMOTE) && (!j.outside() || self.outside < OUTSIDE))?;
         let job = self.jobs.remove(i);
         self.remote += usize::from(job.remote);
+        self.outside += usize::from(job.outside());
         self.running.insert(job.path.clone());
         Some(job)
     }
@@ -82,7 +96,8 @@ impl Thumbs {
     pub fn new(cache: PathBuf, waker: Waker) -> Self {
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let (tx, done) = channel();
-        for _ in 0..WORKERS {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        for _ in 0..(cores / 2).clamp(*WORKERS.start(), *WORKERS.end()) {
             let (queue, tx, cache, waker) = (queue.clone(), tx.clone(), cache.clone(), waker.clone());
             std::thread::spawn(move || {
                 loop {
@@ -96,7 +111,10 @@ impl Thumbs {
                         }
                     };
                     let image = make(&job, &cache).ok();
-                    queue.0.lock().unwrap().remote -= usize::from(job.remote);
+                    let mut q = queue.0.lock().unwrap();
+                    q.remote -= usize::from(job.remote);
+                    q.outside -= usize::from(job.outside());
+                    drop(q);
                     if tx.send((job, image)).is_err() {
                         return;
                     }
@@ -111,17 +129,17 @@ impl Thumbs {
     pub fn begin(&mut self, ctx: &Context) -> bool {
         self.frame += 1;
         self.wanted.clear();
-        let mut taken = 0;
-        // De ocho en ocho: subirlas todas a la vez alargaría este fotograma.
-        for (job, image) in self.done.try_iter().take(8) {
-            taken += 1;
+        // Subirlas todas a la vez alargaría este fotograma.
+        let start = Instant::now();
+        while start.elapsed() < COLLECT {
+            let Ok((job, image)) = self.done.try_recv() else { return false };
             self.queue.0.lock().unwrap().running.remove(&job.path);
             let opaque = image.as_ref().is_some_and(|i| i.pixels().iter().all(|p| p.is_opaque()));
             let texture = image.map(|i| ctx.load_texture("miniatura", i, TextureOptions::LINEAR));
             let thumb = Thumb { texture, opaque, size: job.size, modified: job.modified, last_used: self.frame };
             self.ready.insert(job.path, thumb);
         }
-        taken == 8
+        true
     }
 
     /// La miniatura, si está. Si falta, es de otro tamaño o el archivo ha
@@ -453,6 +471,15 @@ mod tests {
             uri(path),
             "file:///a/!%22%23$%25&'()*+,-.09:%3B%3C=%3E%3F@AZ%5B%5C%5D%5E_%60az%7B%7C%7D~%20%C3%B1"
         );
+    }
+
+    #[test]
+    fn los_programas_de_fuera_no_ocupan_todos_los_hilos() {
+        let job = |name: String| Job { path: name.into(), modified: 0, size: [9, 9], remote: false };
+        let jobs = (0..6).map(|n| job(format!("{n}.jpg"))).chain((0..6).map(|n| job(format!("{n}.pdf")))).collect();
+        let mut queue = Queue { jobs, ..Queue::default() };
+        let next: Vec<_> = (0..8).map(|_| queue.next().unwrap().outside()).collect();
+        assert_eq!(next, [true, true, true, true, false, false, false, false]);
     }
 
     #[test]

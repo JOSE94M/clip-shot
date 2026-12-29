@@ -118,18 +118,30 @@ fn draw_mesh(band: &mut Band, mesh: &Mesh, clip: Rect, tex: &Texture, scale: f32
     // La fuente se pinta a escala 1:1; el resto de texturas se interpolan.
     let smooth = mesh.texture_id != TextureId::default();
     let (top, bottom) = (clip[1] as f32, clip[3] as f32);
-    for tri in mesh.indices.as_chunks::<3>().0 {
+    let mut tris = mesh.indices.as_chunks::<3>().0;
+    while let [tri, rest @ ..] = tris {
+        tris = rest;
         // Cada franja recorre todos los triángulos: los de otras se descartan ya.
         let ys = tri.map(|i| mesh.vertices[i as usize].pos.y * scale);
         if ys.iter().all(|y| *y <= top) || ys.iter().all(|y| *y >= bottom) {
             continue;
         }
-        let v = [0, 1, 2].map(|i| {
-            let mut v = mesh.vertices[tri[i] as usize];
+        let scaled = |i: u32| {
+            let mut v = mesh.vertices[i as usize];
             v.pos.x *= scale;
             v.pos.y *= scale;
             v
-        });
+        };
+        let v = tri.map(scaled);
+        // Una letra o un fondo son dos triángulos seguidos que hacen un rectángulo.
+        if let [[a, b, c], ..] = rest
+            && !smooth
+            && [*a, *b] == [tri[2], tri[1]]
+            && draw_rect(band, &[v[0], v[1], v[2], scaled(*c)], clip, tex)
+        {
+            tris = &rest[1..];
+            continue;
+        }
         draw_triangle(band, &v, clip, tex, smooth);
     }
 }
@@ -152,6 +164,65 @@ fn blend(dst: &mut Color32, src: Color32) {
     }
 }
 
+/// El menor entero que no baja de `v`. El de la biblioteca es una llamada, y se
+/// necesita varias veces por fila.
+#[inline]
+fn ceil(v: f32) -> i32 {
+    let whole = v as i32;
+    whole + i32::from((whole as f32) < v)
+}
+
+/// De una vez, si es un rectángulo recto, de un solo color y con la imagen, si
+/// la hay, a tamaño real. Devuelve si lo ha pintado.
+fn draw_rect(band: &mut Band, [a, b, c, d]: &[Vertex; 4], clip: Clip, tex: &Texture) -> bool {
+    let straight = |a: egui::Pos2, b: egui::Pos2, c: egui::Pos2, d: egui::Pos2| {
+        a.y == b.y && c.y == d.y && a.x == c.x && b.x == d.x && a.x <= b.x && a.y <= c.y
+    };
+    if !(straight(a.pos, b.pos, c.pos, d.pos) && straight(a.uv, b.uv, c.uv, d.uv))
+        || [b.color, c.color, d.color] != [a.color; 3]
+    {
+        return false;
+    }
+    let (x0, x1) = (ceil(a.pos.x - 0.5).max(clip[0]), ceil(b.pos.x - 0.5).min(clip[2]));
+    let (y0, y1) = (ceil(a.pos.y - 0.5).max(clip[1]), ceil(c.pos.y - 0.5).min(clip[3]));
+    if x0 >= x1 || y0 >= y1 {
+        return true;
+    }
+    let len = (x1 - x0) as usize;
+    let rows = (y0 as usize - band.top..y1 as usize - band.top).map(|y| y * band.size.0 + x0 as usize);
+    if a.uv == d.uv {
+        let color = tint(sample(tex, a.uv.x, a.uv.y, false), a.color);
+        for at in rows {
+            let span = &mut band.pixels[at..at + len];
+            match color.a() {
+                255 => span.fill(color),
+                _ if color == Color32::TRANSPARENT => {}
+                _ => span.iter_mut().for_each(|d| blend(d, color)),
+            }
+        }
+        return true;
+    }
+    // Dónde cae el centro del primer píxel, si a cada uno le toca el siguiente.
+    let first = |from: i32, count: usize, (p, q): (f32, f32), (s, t): (f32, f32), size: usize| {
+        let at = |i: i32| (s + (i as f32 + 0.5 - p) * (t - s) / (q - p)) * size as f32;
+        let (start, end) = (at(from), at(from + count as i32 - 1));
+        let fits = start >= 0.0 && end >= 0.0 && end as usize == start as usize + count - 1 && (end as usize) < size;
+        fits.then_some(start as usize)
+    };
+    let col = first(x0, len, (a.pos.x, b.pos.x), (a.uv.x, b.uv.x), tex.width);
+    let row = first(y0, (y1 - y0) as usize, (a.pos.y, c.pos.y), (a.uv.y, c.uv.y), tex.height);
+    let (Some(col), Some(row)) = (col, row) else { return false };
+    for (at, row) in rows.zip(row..) {
+        let texels = &tex.pixels[row * tex.width + col..][..len];
+        for (d, t) in band.pixels[at..at + len].iter_mut().zip(texels) {
+            if *t != Color32::TRANSPARENT {
+                blend(d, tint(*t, a.color));
+            }
+        }
+    }
+    true
+}
+
 fn draw_triangle(band: &mut Band, v: &[Vertex; 3], clip: Clip, tex: &Texture, smooth: bool) {
     let [a, b, c] = [v[0].pos, v[1].pos, v[2].pos];
     let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
@@ -161,8 +232,8 @@ fn draw_triangle(band: &mut Band, v: &[Vertex; 3], clip: Clip, tex: &Texture, sm
     let ymin = a.y.min(b.y).min(c.y);
     let ymax = a.y.max(b.y).max(c.y);
     // Un píxel pertenece al triángulo si su centro cae en [inicio, fin).
-    let y0 = ((ymin - 0.5).ceil() as i32).max(clip[1]);
-    let y1 = ((ymax - 0.5).ceil() as i32).min(clip[3]);
+    let y0 = ceil(ymin - 0.5).max(clip[1]);
+    let y1 = ceil(ymax - 0.5).min(clip[3]);
     if y0 >= y1 {
         return;
     }
@@ -210,8 +281,8 @@ fn draw_triangle(band: &mut Band, v: &[Vertex; 3], clip: Clip, tex: &Texture, sm
         if xl >= xr {
             continue;
         }
-        let x0 = ((xl - 0.5).ceil() as i32).max(clip[0]);
-        let x1 = ((xr - 0.5).ceil() as i32).min(clip[2]);
+        let x0 = ceil(xl - 0.5).max(clip[0]);
+        let x1 = ceil(xr - 0.5).min(clip[2]);
         if x0 >= x1 {
             continue;
         }
@@ -255,7 +326,7 @@ fn exact_row(tex: &Texture, uv: [f32; 2], step: [f32; 2], len: usize) -> Option<
     let (x, y) = (uv[0] * w - 0.5, uv[1] * h - 0.5);
     let last = (len - 1) as f32;
     let (x_end, y_end) = (x + step[0] * w * last, y + step[1] * h * last);
-    let (col, row) = (x.round(), y.round());
+    let (col, row) = (ceil(x - 0.5) as f32, ceil(y - 0.5) as f32);
     // Una décima de píxel de error no se ve.
     let near = |a: f32, b: f32| (a - b).abs() < 0.1;
     if !(near(x, col) && near(x_end, col + last) && near(y, row) && near(y_end, row)) || col < 0.0 || row < 0.0 {
@@ -349,6 +420,48 @@ mod tests {
         draw_mesh(&mut band, &mesh, Rect::EVERYTHING, &texture, 1.0);
         assert!(size * size >= BIG);
         assert!(paint_mesh(mesh, size) == whole);
+    }
+
+    #[test]
+    fn un_rectangulo_sale_igual_que_sus_dos_triangulos() {
+        let texel = |i: usize| Color32::from_white_alpha([0, 60, 200, 255][i % 4]);
+        let letters = Texture { width: 32, height: 32, pixels: (0..32 * 32).map(|i| texel(i * 7 / 3)).collect(), opaque: false };
+        let uv = |x: f32, y: f32| pos2(x / 32.0, y / 32.0);
+        let (ink, glass) = (Color32::from_rgb(220, 200, 90), Color32::from_rgba_premultiplied(40, 10, 60, 90));
+        // Una letra en su sitio, otra movida medio píxel, un fondo, uno que se
+        // sale, una imagen estirada, otra del revés y uno sin ancho.
+        let cases = [
+            ([4.0, 5.0, 13.0, 19.0], [2.0, 3.0, 11.0, 17.0], ink),
+            ([20.4, 5.6, 29.4, 19.6], [2.0, 3.0, 11.0, 17.0], glass),
+            ([2.0, 30.0, 50.5, 41.2], [0.0; 4], glass),
+            ([-8.0, 50.0, 12.0, 90.0], [4.0, 4.0, 24.0, 44.0], ink),
+            ([32.0, 2.0, 60.0, 28.0], [1.0, 1.0, 9.0, 9.0], ink),
+            ([32.0, 44.0, 41.0, 58.0], [11.0, 3.0, 2.0, 17.0], ink),
+            ([50.0, 44.0, 50.0, 58.0], [2.0, 3.0, 11.0, 17.0], ink),
+        ];
+        for scale in [1.0, 1.25] {
+            let draw = |loose: bool| {
+                let mut mesh = Mesh::default();
+                for (at, from, color) in cases {
+                    let rect = Rect::from_min_max(pos2(at[0], at[1]), pos2(at[2], at[3]));
+                    mesh.add_rect_with_uv(rect, Rect::from_min_max(uv(from[0], from[1]), uv(from[2], from[3])), color);
+                }
+                if loose {
+                    // Primero una mitad de todos y luego la otra: van sueltos.
+                    let tris = mesh.indices.as_chunks::<3>().0;
+                    mesh.indices = [0, 1].iter().flat_map(|half| tris.iter().skip(*half).step_by(2)).flatten().copied().collect();
+                }
+                let mut pixels = vec![Color32::from_rgb(20, 30, 40); 64 * 64];
+                for (i, part) in pixels.chunks_mut(64 * 20).enumerate() {
+                    let mut band = Band { size: (64, 64), top: i * 20, bottom: (i * 20 + 20).min(64), pixels: part };
+                    draw_mesh(&mut band, &mesh, Rect::from_min_max(pos2(0.0, 0.0), pos2(58.0, 64.0)), &letters, scale);
+                }
+                pixels
+            };
+            let (whole, loose) = (draw(false), draw(true));
+            let wrong = (0..whole.len()).find(|i| whole[*i] != loose[*i]);
+            assert_eq!(wrong.map(|i| (i % 64, i / 64, whole[i], loose[i])), None, "{scale}");
+        }
     }
 
     #[test]
