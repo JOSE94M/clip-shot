@@ -836,6 +836,7 @@ name = "files-rs"
 version = "0.7.1"
 dependencies = [
  "anyhow",
+ "blocking",
  "chrono",
  "files-index",
  "files-ops",

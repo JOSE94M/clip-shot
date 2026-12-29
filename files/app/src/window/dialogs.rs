@@ -64,6 +64,8 @@ pub enum Dialog {
     Pack { dir: PathBuf, paths: Vec<PathBuf>, text: String, format: Format, ready: bool, error: String },
     Delete { paths: Vec<PathBuf>, inside: Counting },
     Properties { title: String, lines: Vec<(&'static str, String)>, inside: Counting },
+    /// La aplicación va a escribir encima de esto.
+    Replace { to: PathBuf },
     /// Se quiere cerrar con algo en marcha; `leaving`, desde cuándo se está parando.
     Closing { leaving: Option<Instant> },
 }
@@ -127,7 +129,7 @@ impl Dialog {
 }
 
 /// Si la red no contesta se da por libre: el motor no pisa nada.
-fn exists(path: &Path) -> bool {
+pub(super) fn exists(path: &Path) -> bool {
     net::ask(path, |p| fs::symlink_metadata(p).is_ok()).unwrap_or(false)
 }
 
@@ -151,14 +153,18 @@ fn details(path: &Path, meta: &fs::Metadata) -> Vec<(&'static str, String)> {
 
 /// Comprueba un nombre antes de dárselo al motor, que tampoco pisaría nada.
 fn check_name(dir: &Path, name: &str, old: Option<&Path>) -> Result<PathBuf, &'static str> {
+    check_letters(name)?;
     let to = dir.join(name);
+    if old != Some(&to) && exists(&to) { Err("Ya hay algo con ese nombre.") } else { Ok(to) }
+}
+
+pub(super) fn check_letters(name: &str) -> Result<(), &'static str> {
     match name {
         "" => Err("Escribe un nombre."),
         "." | ".." => Err("Ese nombre está reservado."),
         _ if name.contains(['/', '\0']) => Err("No puede llevar «/»."),
         _ if name.len() > 255 => Err("Es demasiado largo."),
-        _ if old != Some(&to) && exists(&to) => Err("Ya hay algo con ese nombre."),
-        _ => Ok(to),
+        _ => Ok(()),
     }
 }
 
@@ -331,6 +337,29 @@ impl Files {
                     return false;
                 }
                 pressed != Some(0) && !outside
+            }
+            Dialog::Replace { to } => {
+                // Dejar pulsado Intro no puede sustituir nada.
+                let again = |i: &egui::InputState| i.events.iter().any(|e| matches!(e, Event::Key { key: Key::Enter, pressed: true, repeat: false, .. }));
+                let mut pressed = None;
+                modal(ui, full, "sustituir", vec2(520.0, 216.0), pal, |ui, rect| {
+                    ui.add(egui::Label::new(RichText::new(format!("¿Sustituir «{}»?", title(to))).heading()).truncate());
+                    ui.add_space(10.0);
+                    if let Some(Ok(m)) = net::ask(to, |p| fs::metadata(p)) {
+                        ui.label(format!("Ya está en «{}»: {}, {}.", title(to.parent().unwrap_or(to)), exact(m.len()), moment(&m)));
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("La aplicación escribirá encima. El que hay no va a la papelera.").color(pal.muted));
+                    pressed = buttons(ui, rect, pal, &[("Cancelar", None), ("Sustituir", Some(DANGER))]);
+                });
+                if pressed == Some(1) || ui.input(again) {
+                    self.replace(std::mem::take(to));
+                    return false;
+                }
+                if pressed == Some(0) {
+                    self.rewrite();
+                }
+                pressed.is_none()
             }
             Dialog::Properties { title, lines, inside } => {
                 let mut pressed = None;
@@ -556,7 +585,12 @@ fn name_field(ui: &mut Ui, width: f32, text: &mut String, ready: &mut bool, erro
 }
 
 /// Botones abajo a la derecha; los que llevan color, rellenos. Devuelve el pulsado.
-fn buttons(ui: &mut Ui, rect: Rect, pal: &Palette, options: &[(&str, Option<Color32>)]) -> Option<usize> {
+fn buttons(ui: &Ui, rect: Rect, pal: &Palette, options: &[(&str, Option<Color32>)]) -> Option<usize> {
+    buttons_as(ui, "opción", rect, pal, options).0
+}
+
+/// Devuelve también dónde empiezan.
+pub(super) fn buttons_as(ui: &Ui, id: &str, rect: Rect, pal: &Palette, options: &[(&str, Option<Color32>)]) -> (Option<usize>, f32) {
     let (mut right, mut pressed) = (rect.right(), None);
     for (i, (name, fill)) in options.iter().enumerate().rev() {
         let ink = match fill {
@@ -567,7 +601,7 @@ fn buttons(ui: &mut Ui, rect: Rect, pal: &Palette, options: &[(&str, Option<Colo
         let text = ui.painter().layout_no_wrap(name.to_string(), FontId::proportional(14.5), ink);
         let size = vec2(text.size().x + 32.0, 38.0);
         let at = Rect::from_min_size(pos2(right - size.x, rect.bottom() - size.y), size);
-        let r = ui.interact(at, Id::unique(("opción", i)), Sense::CLICK);
+        let r = ui.interact(at, Id::unique((id, i)), Sense::CLICK);
         let color = match fill {
             Some(c) if r.hovered() => c.gamma_multiply(0.85),
             Some(c) => *c,
@@ -581,5 +615,5 @@ fn buttons(ui: &mut Ui, rect: Rect, pal: &Palette, options: &[(&str, Option<Colo
         }
         right = at.left() - 10.0;
     }
-    pressed
+    (pressed, right)
 }

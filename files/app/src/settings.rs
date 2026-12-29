@@ -73,6 +73,8 @@ pub struct Settings {
     pub config: Config,
     /// Si las carpetas se abren aquí, y si se quiere que se abran.
     default: (bool, bool),
+    /// Lo mismo con la ventana de elegir archivos, si está el paquete.
+    chooser: Option<(bool, bool)>,
     /// Quién las abre ahora, si no es files-rs.
     other: Option<String>,
 }
@@ -86,11 +88,11 @@ pub enum Outcome {
 impl Settings {
     pub fn new(config: Config) -> Self {
         let (ours, name) = desktop::opens_folders();
-        Self { panel: Panel::new(APP), config, default: (ours, ours), other: name.filter(|_| !ours) }
+        Self { panel: Panel::new(APP), config, default: (ours, ours), chooser: desktop::chooses_files().map(|on| (on, on)), other: name.filter(|_| !ours) }
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) -> Outcome {
-        let (c, default) = (&mut self.config, &mut self.default.1);
+        let (c, default, chooser) = (&mut self.config, &mut self.default.1, &mut self.chooser);
         let now = match &self.other {
             Some(name) => format!("Ahora las abre {name}. Apagarlo lo deja como estaba."),
             None => "Apagarlo lo deja como estaba.".into(),
@@ -100,6 +102,14 @@ impl Settings {
                 section(ui, "Gestor predeterminado");
                 switch(ui, default, "Abrir aquí las carpetas de otros programas", &now);
                 hint(ui, "También «Mostrar en la carpeta» del navegador y de otras aplicaciones. Eso cambia la próxima vez que entres en tu sesión.");
+                section(ui, "Elegir archivos");
+                match chooser {
+                    Some((_, on)) => {
+                        switch(ui, on, "Elegir aquí los archivos de otros programas", "«Abrir», «Subir» y «Guardar como» del navegador y de otras aplicaciones.");
+                        hint(ui, "Apagarlo vuelve a la ventana del escritorio. Al guardar se cierra la que haya abierta. Los programas con ventana propia siguen con la suya.");
+                    }
+                    None => hint(ui, "Para elegir aquí los archivos de otros programas, instala files-rs con su paquete."),
+                }
                 return;
             }
             section(ui, "Qué se ve");
@@ -126,6 +136,10 @@ impl Settings {
                     result = result.and(desktop::set_default(self.default.1));
                     let (ours, name) = desktop::opens_folders();
                     (self.default, self.other) = ((ours, ours), name.filter(|_| !ours));
+                }
+                if let Some((was, on)) = self.chooser.filter(|(was, on)| was != on) {
+                    result = result.and(desktop::set_chooser(on));
+                    self.chooser = desktop::chooses_files().map(|now| (now, now)).or(Some((was, was)));
                 }
                 self.panel.saved(result);
                 Outcome::Saved

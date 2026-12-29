@@ -18,6 +18,9 @@ use std::{
 
 /// Cada cuánto se enseña lo que se lleva leído de una carpeta lenta.
 const BATCH: Duration = Duration::from_millis(120);
+/// Los datos de cada archivo se piden por grupos, entre varios hilos.
+const GROUP: usize = 512;
+const READERS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -140,13 +143,22 @@ fn send(dir: &Path, watcher: &Arc<Watcher>, waker: &Waker, tx: &Sender<Message>)
         Err(e) => return tx.send(Message::Listed(Err(explain(&e)))),
     };
     let (mut batch, mut folders, mut total, mut last) = (Vec::new(), Vec::new(), 0, Instant::now());
-    for entry in list.flatten().filter_map(|e| Entry::read(e.path())) {
-        // Contar lo que hay en cada una sería otra vuelta al servidor por carpeta.
-        if entry.kind == Kind::Folder && !remote {
-            folders.push((total, entry.path.clone()));
+    let mut paths = list.flatten().map(|e| e.path());
+    // En la red cada archivo puede tardar: se enseñan según llegan.
+    let group = if remote { 1 } else { GROUP };
+    loop {
+        let paths: Vec<_> = paths.by_ref().take(group).collect();
+        if paths.is_empty() {
+            break;
         }
-        total += 1;
-        batch.push(entry);
+        for entry in read_all(paths) {
+            // Contar lo que hay en cada una sería otra vuelta al servidor por carpeta.
+            if entry.kind == Kind::Folder && !remote {
+                folders.push((total, entry.path.clone()));
+            }
+            total += 1;
+            batch.push(entry);
+        }
         if last.elapsed() > BATCH {
             tx.send(Message::Entries(std::mem::take(&mut batch)))?;
             waker.wake();
@@ -165,6 +177,20 @@ fn send(dir: &Path, watcher: &Arc<Watcher>, waker: &Waker, tx: &Sender<Message>)
         }
     }
     Ok(())
+}
+
+/// Los datos de cada uno, en el mismo orden.
+fn read_all(paths: Vec<PathBuf>) -> Vec<Entry> {
+    // Para unos pocos no compensa abrir hilos.
+    if paths.len() < GROUP / READERS {
+        return paths.into_iter().filter_map(Entry::read).collect();
+    }
+    let share = paths.len().div_ceil(READERS);
+    std::thread::scope(|s| {
+        let read = |part: &[PathBuf]| part.iter().cloned().filter_map(Entry::read).collect::<Vec<_>>();
+        let parts: Vec<_> = paths.chunks(share).map(|part| s.spawn(move || read(part))).collect();
+        parts.into_iter().flat_map(|part| part.join().expect("leer no falla")).collect()
+    })
 }
 
 fn explain(e: &io::Error) -> String {
@@ -266,6 +292,18 @@ mod tests {
         let mut names = ["foto10", "Ñu", "foto2", "Ábaco", "nz", "oso", "foto02b", "abeto"].map(fold);
         names.sort_by(|a, b| natural(a, b));
         assert_eq!(names, ["abaco", "abeto", "foto2", "foto02b", "foto10", "nz", "ñu", "oso"]);
+    }
+
+    #[test]
+    fn muchos_a_la_vez_salen_todos_y_en_orden() {
+        let dir = crate::test_dir("muchos");
+        let paths: Vec<_> = (0..700).map(|n| dir.join(format!("{n}.txt"))).collect();
+        paths.iter().for_each(|p| fs::write(p, "x").unwrap());
+        fs::remove_file(&paths[300]).unwrap();
+        let read: Vec<_> = read_all(paths.clone()).into_iter().map(|e| e.path).collect();
+        let left: Vec<_> = paths.iter().filter(|p| **p != paths[300]).cloned().collect();
+        assert_eq!(read, left);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

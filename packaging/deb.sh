@@ -21,7 +21,9 @@ package() { # nombre, descripción, recomendados
     install -Dm644 LICENSE "$root/usr/share/doc/$1/copyright"
     # clip-rs se crea el suyo con «clip-rs autostart on».
     if [ "$1" = files-rs ]; then
-        install -Dm644 packaging/files-rs.service "$root/usr/lib/systemd/user/files-rs.service"
+        install -Dm644 -t "$root/usr/lib/systemd/user" packaging/files-rs.service packaging/files-rs-portal.service
+        install -Dm644 packaging/files-rs.portal "$root/usr/share/xdg-desktop-portal/portals/files-rs.portal"
+        install -Dm644 -t "$root/usr/share/dbus-1/services" packaging/org.freedesktop.impl.portal.desktop.files_rs.service
     fi
     mkdir -p "$root/DEBIAN"
     cat > "$root/DEBIAN/control" <<CONTROL

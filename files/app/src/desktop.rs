@@ -1,5 +1,6 @@
-//! El sitio de files-rs en el escritorio: ser quien abre las carpetas y atender
-//! «Mostrar en la carpeta» de otros programas (`org.freedesktop.FileManager1`).
+//! El sitio de files-rs en el escritorio: ser quien abre las carpetas, atender
+//! «Mostrar en la carpeta» de otros programas (`org.freedesktop.FileManager1`) y
+//! ser quien les enseña la ventana de elegir archivos (ver `portal`).
 
 use crate::{open, places};
 use anyhow::{Context as _, Result, bail};
@@ -25,6 +26,13 @@ const FOLDERS: &str = "inode/directory";
 const INSTALLED: &str = "/usr/bin/files-rs";
 const ENTRY: &str = include_str!("../../../packaging/files-rs.desktop");
 const SERVICE: &str = include_str!("../../../packaging/files-rs.service");
+/// El portal: qué atiende y dónde se dice quién lo atiende.
+const CHOOSER: &str = "org.freedesktop.impl.portal.FileChooser";
+const OURS: &str = "org.freedesktop.impl.portal.FileChooser=files-rs;";
+const BEFORE: &str = "# Antes de files-rs: ";
+const PREFERRED: &str = "[preferred]";
+const PORTALS: &str = "xdg-desktop-portal";
+const COPY: &str = "# Copia hecha por files-rs, que la borra al dejar de elegir los archivos.\n";
 
 /// Quién abre ahora las carpetas: si es files-rs y, si no, cómo se llama.
 pub fn opens_folders() -> (bool, Option<String>) {
@@ -179,27 +187,125 @@ fn others(value: &str) -> String {
 
 /// Delante del que hubiera, que queda de reserva por si files-rs falta.
 fn with_us(text: &str, add: bool) -> String {
-    let (mut out, found) = edit_folders(text, |value| Some(format!("{ID};{}", others(value))));
-    if found || !add {
-        return out;
-    }
-    let line = format!("{FOLDERS}={ID};\n");
+    let (out, found) = edit_folders(text, |value| Some(format!("{ID};{}", others(value))));
+    if found || !add { out } else { add_key(out, SECTION, FOLDERS, &format!("{ID};")) }
+}
+
+/// Añade un valor al principio de su parte de la lista.
+fn add_key(mut out: String, section: &str, key: &str, value: &str) -> String {
+    let line = format!("{key}={value}\n");
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
     let mut at = 0;
     for l in out.split_inclusive('\n') {
         at += l.len();
-        if l.trim() == SECTION {
+        if l.trim() == section {
             out.insert_str(at, &line);
             return out;
         }
     }
-    out + SECTION + "\n" + &line
+    out + section + "\n" + &line
 }
 
 fn without_us(text: &str, _: bool) -> String {
     edit_folders(text, |value| Some(others(value)).filter(|rest| !rest.is_empty())).0
+}
+
+/// Las carpetas donde se dice quién atiende cada portal, de más a menos
+/// importante, y los escritorios. Solo cuenta el primer archivo que haya.
+struct Portals {
+    dirs: Vec<PathBuf>,
+    desktops: Vec<String>,
+}
+
+impl Portals {
+    fn load() -> Self {
+        let mut dirs = vec![places::xdg("XDG_CONFIG_HOME", ".config")];
+        dirs.extend(open::dirs("XDG_CONFIG_DIRS", "/etc/xdg"));
+        dirs.push("/etc".into());
+        dirs.extend(open::data_dirs());
+        let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_lowercase();
+        Self {
+            dirs: dirs.into_iter().map(|d| d.join(PORTALS)).collect(),
+            desktops: desktops.split(':').filter(|d| !d.is_empty()).map(str::to_string).collect(),
+        }
+    }
+
+    fn names(&self) -> impl Iterator<Item = String> {
+        self.desktops.iter().map(|d| format!("{d}-portals.conf")).chain(["portals.conf".into()])
+    }
+
+    /// El archivo que manda ahora.
+    fn current(&self) -> Option<(PathBuf, String)> {
+        self.dirs.iter().flat_map(|dir| self.names().map(|n| dir.join(n))).find_map(|path| {
+            let text = fs::read_to_string(&path).ok()?;
+            Some((path, text))
+        })
+    }
+
+    fn chooses(&self) -> bool {
+        self.current().is_some_and(|(_, text)| text.lines().any(|l| l == OURS))
+    }
+
+    /// Sin files-rs, el portal pasa solo al de este escritorio. Nombrar otro
+    /// detrás no sirve de reserva: la versión 1.18 no mira el orden, y coge
+    /// cualquiera de los que estén.
+    fn add(&self) -> Result<()> {
+        let own = &self.dirs[0];
+        let (path, text) = match self.current() {
+            Some((path, text)) if path.starts_with(own) => (path, text),
+            // Uno propio tapa al del sistema entero: tiene que decir lo mismo.
+            Some((path, text)) => (own.join(path.file_name().unwrap_or_default()), COPY.to_string() + &text),
+            None => (own.join(self.names().next().unwrap_or_default()), COPY.into()),
+        };
+        // La línea que hubiera se guarda para cuando se apague.
+        let line = |l: &str| match l.split_once('=') {
+            Some((key, _)) if key.trim() == CHOOSER => format!("{BEFORE}{l}"),
+            _ => l.to_string(),
+        };
+        let out = without_ours(&text).split_inclusive('\n').map(line).collect();
+        let (key, value) = OURS.split_once('=').unwrap_or_default();
+        replace(&path, &add_key(out, PREFERRED, key, value))
+    }
+
+    fn remove(&self) -> Result<()> {
+        for path in self.names().map(|n| self.dirs[0].join(n)) {
+            let Ok(text) = fs::read_to_string(&path) else { continue };
+            if text.starts_with(COPY) {
+                fs::remove_file(&path)?;
+            } else if text.lines().any(|l| l == OURS) {
+                replace(&path, &without_ours(&text))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// El archivo como estaba antes de `Portals::add`.
+fn without_ours(text: &str) -> String {
+    let lines = text.split_inclusive('\n').filter(|l| l.trim_end() != OURS);
+    lines.map(|l| l.strip_prefix(BEFORE).unwrap_or(l)).collect()
+}
+
+/// Si los archivos de otros programas se eligen aquí. Nada si no se puede: el
+/// escritorio solo conoce los portales que instala un paquete.
+pub fn chooses_files() -> Option<bool> {
+    let known = open::data_dirs().iter().any(|d| d.join(PORTALS).join("portals/files-rs.portal").is_file());
+    known.then(|| Portals::load().chooses())
+}
+
+/// Pone o quita la ventana de elegir archivos.
+pub fn set_chooser(on: bool) -> Result<()> {
+    if on && chooses_files().is_none() {
+        bail!("Para esto files-rs tiene que estar instalado con su paquete.");
+    }
+    let portals = Portals::load();
+    if on { portals.add()? } else { portals.remove()? }
+    // Solo lo lee al arrancar. Si no está en marcha, ya lo leerá.
+    // Y systemd puede no conocer aún el servicio, si se acaba de instalar.
+    let restart = systemctl(&["daemon-reload"]).and_then(|_| systemctl(&["try-restart", "xdg-desktop-portal.service"]));
+    restart.context("Guardado, pero no cambia hasta que vuelvas a entrar en tu sesión")
 }
 
 struct FileManager {
@@ -310,6 +416,44 @@ mod tests {
         assert_eq!((read("de-verdad").as_str(), read("cosmic-mimeapps.list").as_str()), (line, line));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 4, "sin restos");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn la_ventana_de_elegir_se_pone_y_se_quita() {
+        let root = crate::test_dir("portales");
+        let (own, system) = (root.join("config"), root.join("system"));
+        let portals = Portals { dirs: vec![own.clone(), root.join("etc"), system.clone()], desktops: vec!["cosmic".into()] };
+        let cosmic = "[preferred]\ndefault=cosmic;gtk;\norg.freedesktop.impl.portal.Secret=oo7-portal;gnome-keyring;\n";
+        fs::create_dir_all(&system).unwrap();
+        fs::write(system.join("cosmic-portals.conf"), cosmic).unwrap();
+        fs::write(system.join("portals.conf"), "[preferred]\ndefault=otro\n").unwrap();
+        assert!(!portals.chooses());
+        // Encenderlo dos veces es lo mismo que una, y no se pierde lo del sistema.
+        for _ in 0..2 {
+            portals.add().unwrap();
+            assert!(portals.chooses());
+            let now = fs::read_to_string(own.join("cosmic-portals.conf")).unwrap();
+            assert_eq!(now, COPY.to_string() + &cosmic.replace("[preferred]\n", &format!("[preferred]\n{OURS}\n")));
+        }
+        portals.remove().unwrap();
+        assert_eq!((portals.chooses(), fs::read_dir(&own).unwrap().count()), (false, 0));
+
+        // Lo que ya fuera de quien lo usa se queda como estaba.
+        for mine in [cosmic.to_string(), format!("{cosmic}{CHOOSER}=gtk\n"), "[preferred]\ndefault=gtk".into(), "[preferred]\n".into()] {
+            fs::write(own.join("portals.conf"), &mine).unwrap();
+            portals.add().unwrap();
+            assert!(portals.chooses(), "{mine}");
+            portals.remove().unwrap();
+            assert_eq!(fs::read_to_string(own.join("portals.conf")).unwrap().trim(), mine.trim());
+        }
+        fs::remove_file(own.join("portals.conf")).unwrap();
+        // Y sin nada en ninguna parte.
+        fs::remove_dir_all(&system).unwrap();
+        portals.add().unwrap();
+        assert!(portals.chooses() && own.join("cosmic-portals.conf").is_file());
+        portals.remove().unwrap();
+        assert_eq!(fs::read_dir(&own).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

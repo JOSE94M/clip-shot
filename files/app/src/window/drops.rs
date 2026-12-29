@@ -117,7 +117,7 @@ impl Files {
             self.load = Some(Load::new(data.clone()));
         }
         let Some(load) = &self.load else { return };
-        let busy = self.is_asking() || self.choice.is_some() || self.preview.is_some() || self.settings.is_some();
+        let busy = self.chooser.is_some() || self.is_asking() || self.choice.is_some() || self.preview.is_some() || self.settings.is_some();
         let under = targets.into_iter().rfind(|(rect, _)| rect.contains(over.pos)).filter(|_| !busy);
         let landing = under.and_then(|(rect, dir)| {
             let (what, answer) = load.landing(&over, &dir, &self.jobs, ui.input(|i| i.modifiers))?;

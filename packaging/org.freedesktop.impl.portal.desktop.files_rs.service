@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.files_rs
+Exec=/usr/bin/files-rs portal
+SystemdService=files-rs-portal.service

@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+# Esperar a una ventana sin parar las demás; zbus ya lo usa.
+blocking = "1"
 chrono.workspace = true
 files-index.workspace = true
 files-ops.workspace = true

@@ -9,7 +9,10 @@ use std::{
     ffi::{OsStr, OsString},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
 };
 
@@ -62,6 +65,71 @@ pub struct Found {
 
 const ROOT: usize = usize::MAX;
 
+// Abriendo cada hijo desde su padre, NOFOLLOW también cubre los cambios entre
+// la lectura del nombre y la apertura de la carpeta.
+const FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW);
+
+/// Lo que ha leído un hilo de una vez, y qué subcarpetas ha dejado a otros:
+/// su posición y el número de la parte en la que están.
+type Part = (Index, Vec<(usize, usize)>);
+
+/// Una carpeta sin leer, con su ruta y el número de parte que le toca.
+type Job = (Dir, PathBuf, usize);
+
+/// El reparto entre hilos: el que tiene trabajo da subcarpetas a los que no.
+struct Work {
+    /// Lo que está por leer, y cuántos hilos esperan.
+    queue: Mutex<(Vec<Job>, usize)>,
+    wake: Condvar,
+    /// Hilos a los que aún no se les ha dado nada.
+    idle: AtomicUsize,
+    parts: Mutex<Vec<Option<Part>>>,
+}
+
+impl Work {
+    fn run(&self, options: &Options, threads: usize, cancelled: &(impl Fn() -> bool + Sync)) {
+        let mut queue = self.queue.lock().unwrap();
+        loop {
+            if let Some((dir, root, number)) = queue.0.pop() {
+                drop(queue);
+                let mut given = Vec::new();
+                let index = Index::walk(root, dir, options, cancelled, |index, dir, id| {
+                    let take = |n: usize| n.checked_sub(1);
+                    if self.idle.try_update(Ordering::Relaxed, Ordering::Relaxed, take).is_err() {
+                        return Some(dir);
+                    }
+                    let mut parts = self.parts.lock().unwrap();
+                    parts.push(None);
+                    let number = parts.len() - 1;
+                    drop(parts);
+                    given.push((id, number));
+                    self.queue.lock().unwrap().0.push((dir, index.path(id), number));
+                    self.wake.notify_one();
+                    None
+                });
+                self.parts.lock().unwrap()[number] = index.map(|index| (index, given));
+                self.idle.fetch_add(1, Ordering::Relaxed);
+                queue = self.queue.lock().unwrap();
+                continue;
+            }
+            // El último que se queda sin nada avisa a los demás de que se ha acabado.
+            queue.1 += 1;
+            if queue.1 == threads {
+                self.wake.notify_all();
+                return;
+            }
+            queue = self.wake.wait_while(queue, |q| q.0.is_empty() && q.1 < threads).unwrap();
+            if queue.0.is_empty() {
+                return;
+            }
+            queue.1 -= 1;
+        }
+    }
+}
+
 struct Entry {
     parent: usize,
     text_end: usize,
@@ -81,31 +149,104 @@ pub struct Index {
 impl Index {
     /// Devuelve None si se cancela. Se saltan las carpetas inaccesibles.
     pub fn build(root: &Path, options: &Options, cancel: &AtomicBool) -> Option<Index> {
-        Self::build_until(root, options, || cancel.load(Ordering::Relaxed))
+        let cores = thread::available_parallelism().map_or(1, |n| n.get());
+        Self::build_with(root, options, (cores / 2).clamp(1, 8), || {
+            cancel.load(Ordering::Relaxed)
+        })
     }
 
-    fn build_until(
+    /// Entre varios hilos. El resultado es el mismo que con uno solo.
+    fn build_with(
         root: &Path,
         options: &Options,
-        mut cancelled: impl FnMut() -> bool,
+        threads: usize,
+        cancelled: impl Fn() -> bool + Sync,
     ) -> Option<Index> {
         if cancelled() {
             return None;
         }
-        let mut index = Self {
-            root: root.into(),
+        let Ok(dir) = open(root.components().as_path(), FLAGS, Mode::empty()).and_then(Dir::new)
+        else {
+            return Some(Self::new(root.into()));
+        };
+        let work = Work {
+            queue: Mutex::new((vec![(dir, root.into(), 0)], 0)),
+            wake: Condvar::new(),
+            idle: AtomicUsize::new(threads - 1),
+            parts: Mutex::new(vec![None]),
+        };
+        thread::scope(|s| {
+            for _ in 1..threads {
+                s.spawn(|| work.run(options, threads, &cancelled));
+            }
+            work.run(options, threads, &cancelled);
+        });
+        let parts = work.parts.into_inner().unwrap();
+        // Falta alguna parte: se ha cancelado.
+        let mut parts = parts.into_iter().collect::<Option<Vec<_>>>()?;
+        if parts.len() == 1 {
+            let mut index = parts.pop()?.0;
+            index.shrink();
+            return Some(index);
+        }
+        let mut index = Self::new(root.into());
+        index.entries.reserve_exact(parts.iter().map(|p| p.0.entries.len()).sum());
+        index.text.reserve_exact(parts.iter().map(|p| p.0.text.len()).sum());
+        index.originals.reserve_exact(parts.iter().map(|p| p.0.originals.len()).sum());
+        index.join(&mut parts, 0, ROOT);
+        Some(index)
+    }
+
+    /// Pone la parte `number`, que cuelga de `under`, y las que salieron de
+    /// ella justo donde estarían si se hubiera leído todo seguido.
+    fn join(&mut self, parts: &mut [Part], number: usize, under: usize) {
+        let (part, given) = std::mem::replace(&mut parts[number], (Self::new(PathBuf::new()), Vec::new()));
+        let mut given = given.into_iter().peekable();
+        let mut place = Vec::with_capacity(part.entries.len());
+        for (id, entry) in part.entries.iter().enumerate() {
+            let now = self.entries.len();
+            place.push(now);
+            self.text.push_str(part.text(id));
+            let start = if id == 0 { 0 } else { part.entries[id - 1].original_end };
+            self.originals.extend_from_slice(&part.originals[start..entry.original_end]);
+            self.entries.push(Entry {
+                parent: if entry.parent == ROOT { under } else { place[entry.parent] },
+                text_end: self.text.len(),
+                original_end: self.originals.len(),
+                ..*entry
+            });
+            if let Some((_, child)) = given.next_if(|(from, _)| *from == id) {
+                self.join(parts, child, now);
+            }
+        }
+    }
+
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
             entries: Vec::new(),
             text: String::new(),
             originals: Vec::new(),
-        };
-        // Abriendo cada hijo desde su padre, NOFOLLOW también cubre los cambios
-        // entre la lectura del nombre y la apertura de la carpeta.
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-        let mut stack = Vec::new();
-        if let Ok(dir) = open(root.components().as_path(), flags, Mode::empty()).and_then(Dir::new)
-        {
-            stack.push((dir, ROOT));
         }
+    }
+
+    fn shrink(&mut self) {
+        self.entries.shrink_to_fit();
+        self.text.shrink_to_fit();
+        self.originals.shrink_to_fit();
+    }
+
+    /// Lee una carpeta y lo que cuelga de ella. A `give` se le ofrece cada
+    /// subcarpeta con su posición, y devuelve las que no quiera.
+    fn walk(
+        root: PathBuf,
+        dir: Dir,
+        options: &Options,
+        cancelled: impl Fn() -> bool,
+        mut give: impl FnMut(&Index, Dir, usize) -> Option<Dir>,
+    ) -> Option<Index> {
+        let mut index = Self::new(root);
+        let mut stack = vec![(dir, ROOT)];
         while let Some((dir, parent)) = stack.last_mut() {
             if cancelled() {
                 return None;
@@ -136,13 +277,13 @@ impl Index {
                 kind => kind == FileType::Directory,
             };
             let id = index.insert(raw, *parent, is_dir);
-            if is_dir && let Ok(child) = openat(fd, name, flags, Mode::empty()).and_then(Dir::new) {
+            if is_dir
+                && let Ok(child) = openat(fd, name, FLAGS, Mode::empty()).and_then(Dir::new)
+                && let Some(child) = give(&index, child, id)
+            {
                 stack.push((child, id));
             }
         }
-        index.entries.shrink_to_fit();
-        index.text.shrink_to_fit();
-        index.originals.shrink_to_fit();
         (!cancelled()).then_some(index)
     }
 
@@ -335,13 +476,43 @@ mod tests {
             std::fs::write(root.path().join(i.to_string()), []).unwrap();
         }
         // Cancelar tras varias entradas sin depender de la velocidad del disco.
-        let mut checks = 0;
-        let result = Index::build_until(root.path(), &Options::default(), || {
-            checks += 1;
-            checks == 7
-        });
+        let checks = AtomicUsize::new(0);
+        let stop = || checks.fetch_add(1, Ordering::Relaxed) == 6;
+        let result = Index::build_with(root.path(), &Options::default(), 1, stop);
         assert!(result.is_none());
-        assert_eq!(checks, 7);
+        assert_eq!(checks.into_inner(), 7);
+        // Con varios hilos basta con que uno se quede a medias.
+        let checks = AtomicUsize::new(0);
+        let stop = || checks.fetch_add(1, Ordering::Relaxed) >= 6;
+        assert!(Index::build_with(root.path(), &Options::default(), 4, stop).is_none());
+    }
+
+    #[test]
+    fn entre_varios_hilos_sale_lo_mismo_y_en_el_mismo_orden() {
+        let root = tempdir().unwrap();
+        for a in 0..12 {
+            for b in 0..a {
+                let dir = root.path().join(format!("Capa {a}/ñ{b}/dentro"));
+                std::fs::create_dir_all(&dir).unwrap();
+                for c in 0..b {
+                    std::fs::write(dir.join(OsStr::from_bytes(&[b'X', b'0' + c, 0xff])), []).unwrap();
+                    std::fs::write(dir.join(format!("Árbol {c}")), []).unwrap();
+                }
+            }
+            std::fs::write(root.path().join(format!("suelto {a}")), []).unwrap();
+        }
+        let all = |threads| {
+            let index = Index::build_with(root.path(), &Options::default(), threads, || false).unwrap();
+            let hits = index.find_only("", |_, _| true, usize::MAX).hits;
+            let one = index.find("arbol 7", 99).total;
+            (hits.into_iter().map(|h| (h.path, h.is_dir)).collect::<Vec<_>>(), index.stats(), one)
+        };
+        let one = all(1);
+        assert!(one.0.len() > 500 && one.2 == 6, "{} {}", one.0.len(), one.2);
+        // El reparto cambia cada vez; lo que sale, no.
+        for _ in 0..30 {
+            assert_eq!(all(6), one);
+        }
     }
 
     #[test]

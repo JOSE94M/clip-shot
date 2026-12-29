@@ -1,5 +1,6 @@
 //! La ventana: pestañas, carpetas principales, vista y, al lado, un nivel más.
 
+mod chooser;
 mod dialogs;
 mod drops;
 
@@ -22,6 +23,8 @@ use crate::{
     watch::{Change, Watch, Watcher},
 };
 use anyhow::Result;
+use chooser::Chooser;
+pub use chooser::{Keep, SIZE as CHOOSER_SIZE};
 use chrono::{Datelike, Local};
 use dialogs::Dialog;
 pub use drops::is_pulled;
@@ -81,6 +84,8 @@ pub enum Action {
     Clip { cut: bool },
     Paste,
     NewFolder,
+    /// Desde la cabecera de una de las dos carpetas a la vista.
+    NewFolderIn { side: bool },
     Rename,
     Trash,
     Delete,
@@ -110,6 +115,8 @@ pub enum Action {
     Enter(PathBuf),
     Open(PathBuf),
     OpenWith(PathBuf),
+    /// Una terminal en esa carpeta.
+    Terminal(PathBuf),
     BackTo(PathBuf),
     Up,
     History(bool),
@@ -127,6 +134,8 @@ pub enum Action {
     EditPath,
     Settings,
     Preview,
+    /// Devolver lo elegido a la aplicación que lo ha pedido.
+    Accept,
 }
 
 struct Tab {
@@ -266,6 +275,8 @@ pub struct Files {
     typed: (String, f64),
     /// Lo girado de la rueda con Ctrl que aún no llega a un cambio de tamaño.
     wheel: f32,
+    /// Se está eligiendo para otra aplicación.
+    chooser: Option<Chooser>,
     done: bool,
     /// Queda algo por leer o por pintar.
     pub busy: bool,
@@ -311,6 +322,7 @@ impl Files {
             last_click: None,
             typed: (String::new(), 0.0),
             wheel: 0.0,
+            chooser: None,
             done: false,
             busy: true,
         };
@@ -393,6 +405,9 @@ impl Files {
         if !item.side && tab.search.is_none() && tab.side.as_ref().is_some_and(|s| s.dir != item.path) {
             self.close_side();
         }
+        if let Some(chooser) = self.chooser.as_mut().filter(|c| c.saves() && item.kind != Kind::Folder) {
+            chooser.name = title(&item.path);
+        }
     }
 
     /// Si esta pulsación completa una doble, lo que se pulsó la primera vez: al
@@ -410,13 +425,21 @@ impl Files {
     }
 
     fn open(&mut self, path: PathBuf) {
+        if self.chooser.is_some() {
+            return self.take(path);
+        }
         self.opening.push(background(&self.waker, move || open::open(&path)));
     }
 
     fn apply(&mut self, action: Action, now: f64) {
         self.notice = None;
         self.menu = None;
+        let single = self.chooser.as_ref().is_some_and(Chooser::is_single);
         match action {
+            _ if self.chooser.is_some() && chooser::is_forbidden(&action) => {}
+            Action::Select { item, .. } if single => self.pick(&item),
+            Action::SelectAll if single => {}
+            Action::Accept => self.accept(),
             Action::Go(dir) => self.go(Place::new(dir)),
             Action::Click(item, at) => {
                 if self.doubled(at, now) {
@@ -468,6 +491,10 @@ impl Files {
                 if let Some(dir) = self.writable() {
                     self.dialog = Some(Dialog::new_folder(dir));
                 }
+            }
+            Action::NewFolderIn { side } => {
+                self.look_at(side);
+                self.apply(Action::NewFolder, now);
             }
             Action::Rename => {
                 let paths = self.selection();
@@ -563,6 +590,7 @@ impl Files {
             }
             Action::Enter(dir) => self.enter(dir),
             Action::Open(path) => self.open(path),
+            Action::Terminal(dir) => self.opening.push(background(&self.waker, move || open::terminal(&dir))),
             Action::OpenWith(path) => {
                 let file = path.clone();
                 let incoming = Some(background(&self.waker, move || open::programs(&file)));
@@ -794,6 +822,10 @@ impl Files {
     }
 
     fn finish(&mut self, job: jobs::Job) {
+        // Se crea para usarla: se entra ya en ella.
+        if let ([made], What::Create, true) = (&job.made[..], job.what, self.chooser.is_some()) {
+            self.go(Place::new(made.clone()));
+        }
         self.welcome(&job.made, !matches!(job.what, What::Trash | What::Delete) && job.is_recent());
         if job.what == What::Trash {
             self.places = places::load();
@@ -994,6 +1026,10 @@ impl App for Files {
         Some(MIN_SIZE)
     }
 
+    fn parent(&self) -> Option<&str> {
+        self.chooser.as_ref()?.request.parent.strip_prefix("wayland:")
+    }
+
     fn ui(&mut self, _win: usize, ui: &mut Ui) {
         self.waker.0.get_or_init(|| ui.ctx().clone());
         if self.thumbs.begin(ui.ctx()) {
@@ -1005,6 +1041,7 @@ impl App for Files {
             self.tab().panes().filter(|p| p.remote).for_each(|p| p.changed(None));
         }
         self.receive();
+        self.filter();
         let (order, watcher, waker) = (self.order, self.watcher.clone(), self.waker.clone());
         // Solo la pestaña a la vista: las demás se ponen al día al volver a ellas.
         let reading = self.tab().panes().fold(false, |busy, p| p.receive(order, &watcher, &waker) | busy);
@@ -1049,7 +1086,8 @@ impl Files {
         let line = pal.border.gamma_multiply(0.6);
         p.rect_filled(full, 0.0, pal.bg);
         let top = Rect::from_min_size(full.min, vec2(full.width(), BAR));
-        let bottom = Rect::from_min_max(pos2(full.left(), full.bottom() - BAR), full.max);
+        let foot = self.chooser.as_ref().map_or(BAR, Chooser::height);
+        let bottom = Rect::from_min_max(pos2(full.left(), full.bottom() - foot), full.max);
         let sidebar = if full.width() < NARROW { 0.0 } else { SIDEBAR };
         let left = Rect::from_min_max(top.left_bottom(), pos2(full.left() + sidebar, bottom.top()));
         for r in [top, bottom, left] {
@@ -1110,14 +1148,21 @@ impl Files {
         self.path_field(ui, head, actions);
         self.land(ui, targets, pal);
         p.hline(full.x_range(), bottom.top(), Stroke::new(1.0, line));
-        self.footer(ui, bottom, pal, actions);
+        match self.chooser {
+            Some(_) => self.chooser_footer(ui, bottom, pal, actions),
+            None => self.footer(ui, bottom, pal, actions),
+        }
     }
 
     fn toolbar(&mut self, ui: &Ui, bar: Rect, pal: &Palette, actions: &mut Vec<Action>, targets: &mut Vec<(Rect, PathBuf)>) {
         let p = ui.painter();
-        let settings = view::icon_button(ui, pos2(bar.right() - 30.0, bar.center().y), look::TUNE, "ajustes", pal, true);
-        if settings.on_hover_text("Ajustes").clicked() {
-            actions.push(Action::Settings);
+        // Al elegir para otra aplicación no hay ajustes, ni se deja su hueco.
+        let bar = if self.chooser.is_some() { bar.with_max_x(bar.right() + 42.0) } else { bar };
+        if self.chooser.is_none() {
+            let settings = view::icon_button(ui, pos2(bar.right() - 30.0, bar.center().y), look::TUNE, "ajustes", pal, true);
+            if settings.on_hover_text("Ajustes").clicked() {
+                actions.push(Action::Settings);
+            }
         }
         let names = bar.width() > NARROW;
         let button = Rect::from_min_size(pos2(bar.right() - if names { 190.0 } else { 98.0 }, bar.top() + 7.0), vec2(if names { 134.0 } else { 42.0 }, 42.0));
@@ -1380,6 +1425,10 @@ impl Files {
         }
         let hit = |m: Modifiers, k: Key| ui.input_mut(|i| i.consume_key(m, k));
         let (none, ctrl, alt) = (Modifiers::NONE, Modifiers::CTRL, Modifiers::ALT);
+        // Esc cierra la lista de tipos, no la ventana.
+        if self.chooser.is_some() && egui::Popup::is_any_open(ui.ctx()) {
+            return;
+        }
         if hit(none, Key::Escape) {
             // Se cierra lo último que se abrió.
             if self.menu.take().is_none()
@@ -1388,6 +1437,7 @@ impl Files {
                 && !self.dismiss()
                 && self.tab().search.take().is_none()
             {
+                self.done |= self.chooser.is_some();
                 self.notice = None;
                 self.close_side();
             }
@@ -1413,9 +1463,12 @@ impl Files {
         if self.preview.is_none() && self.tab().search.is_some() && hit(alt, Key::R) {
             return actions.push(Action::SearchRegex);
         }
+        if self.chooser_keys(ui, actions) {
+            return;
+        }
         // Mientras se escribe lo que se busca, solo se recorren los resultados.
         let writing = self.tab().search.is_some() && ui.ctx().text_edit_focused();
-        let extend = ui.input(|i| i.modifiers.shift);
+        let extend = ui.input(|i| i.modifiers.shift) && !self.chooser.as_ref().is_some_and(Chooser::is_single);
         let picked = self.tab().active().entry().map(|e| (e.path.clone(), e.kind));
         if self.preview.is_some() {
             if hit(none, Key::Space) {
@@ -1424,6 +1477,7 @@ impl Files {
             }
         } else if !writing {
             let tabs = self.tabs.len();
+            let here = self.terminal_here();
             let mut on = |m, k, action: Action| {
                 if hit(m, k) {
                     actions.push(action);
@@ -1439,6 +1493,9 @@ impl Files {
             on(ctrl, Key::Z, Action::Undo);
             on(ctrl, Key::F, Action::Search);
             on(none, Key::F2, Action::Rename);
+            if let Some(dir) = here {
+                on(none, Key::F4, Action::Terminal(dir));
+            }
             on(Modifiers::SHIFT, Key::Delete, Action::Delete);
             on(none, Key::Delete, Action::Trash);
             on(alt, Key::Enter, Action::Properties);
@@ -1577,8 +1634,18 @@ impl Files {
 
     /// Lo que se puede hacer con lo elegido o, sin elemento, en la carpeta.
     /// Un nombre vacío es una raya.
+    /// La carpeta que se usa, si tiene sentido abrir ahí una terminal.
+    fn terminal_here(&mut self) -> Option<PathBuf> {
+        let tab = self.tab();
+        let dir = tab.active().dir.clone();
+        (tab.search.is_none() && self.chooser.is_none() && self.jobs.trashed(&dir).is_none()).then_some(dir)
+    }
+
     fn options(&mut self, item: Option<Item>) -> Vec<(&'static str, &'static str, Action)> {
         const LINE: (&str, &str, Action) = ("", "", Action::Reload);
+        if self.chooser.is_some() {
+            return self.chooser_options(item);
+        }
         let many = self.tab().active().chosen.len() > 1;
         let Some(item) = item else {
             if self.jobs.trashed(&self.tabs[self.current].main.dir).is_some() {
@@ -1589,6 +1656,7 @@ impl Files {
                 ("Pegar", "Ctrl+V", Action::Paste),
                 ("Deshacer", "Ctrl+Z", Action::Undo),
                 LINE,
+                ("Abrir en una terminal", "F4", Action::Terminal(self.tab().active().dir.clone())),
                 ("Elegir todo", "Ctrl+A", Action::SelectAll),
                 ("Propiedades", "Alt+Intro", Action::Properties),
             ];
@@ -1598,6 +1666,9 @@ impl Files {
             out.push(("Abrir", "Intro", Action::Go(item.path.clone())));
             out.push(("Abrir al lado", "", Action::Enter(item.path.clone())));
             out.push(("Abrir en otra pestaña", "", Action::NewTab(item.path.clone())));
+            if self.jobs.trashed(&item.path).is_none() {
+                out.push(("Abrir en una terminal", "", Action::Terminal(item.path.clone())));
+            }
             out.push(LINE);
         } else if !many {
             out.push(("Abrir", "Intro", Action::Open(item.path.clone())));
@@ -1629,6 +1700,15 @@ impl Files {
                     out.push(("Cambiar el nombre", "F2", Action::Rename));
                 }
                 out.push(("A la papelera", "Supr", Action::Trash));
+            }
+        }
+        // Lo de la carpeta, también desde un archivo: puede no quedar hueco.
+        if self.tab().search.is_none() && self.jobs.trashed(&item.path).is_none() {
+            out.push(LINE);
+            out.push(("Carpeta nueva aquí", "Ctrl+Mayús+N", Action::NewFolder));
+            out.push(("Pegar aquí", "Ctrl+V", Action::Paste));
+            if let Some(dir) = self.terminal_here() {
+                out.push(("Terminal aquí", "F4", Action::Terminal(dir)));
             }
         }
         out.extend([LINE, ("Propiedades", "Alt+Intro", Action::Properties)]);

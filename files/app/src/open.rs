@@ -35,6 +35,42 @@ pub fn open(path: &Path) -> Result<()> {
     program.launch(path)
 }
 
+/// Los nombres de estos tipos y de los que incluyen, con comodines. `None` si
+/// vale cualquiera.
+pub fn globs(kinds: &[String]) -> Option<Vec<String>> {
+    globs_in(&data_dirs().iter().map(|d| d.join("mime")).collect::<Vec<_>>(), kinds)
+}
+
+fn globs_in(mime: &[PathBuf], kinds: &[String]) -> Option<Vec<String>> {
+    if kinds.iter().any(|k| ["*", "*/*", "application/octet-stream"].contains(&k.as_str())) {
+        return None;
+    }
+    let read = |name: &str| mime.iter().filter_map(|d| fs::read_to_string(d.join(name)).ok()).collect::<String>();
+    let (aliases, parents, globs) = (read("aliases"), read("subclasses"), read("globs2"));
+    let pairs = |text: &'_ str| text.lines().filter_map(|l| l.split_once(' ')).map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+    let mut wanted: HashSet<String> = kinds.iter().cloned().collect();
+    // Se puede pedir por el nombre antiguo.
+    wanted.extend(pairs(&aliases).into_iter().filter(|(old, _)| kinds.contains(old)).map(|(_, new)| new));
+    let parents = pairs(&parents);
+    let is_wanted = |wanted: &HashSet<String>, kind: &str| {
+        let whole = |k: &String| k.strip_suffix('*').is_some_and(|start| kind.starts_with(start));
+        wanted.contains(kind) || kinds.iter().any(whole) || (kind.starts_with("text/") && wanted.contains("text/plain"))
+    };
+    loop {
+        let more: Vec<_> = parents.iter().filter(|(child, up)| !wanted.contains(child) && is_wanted(&wanted, up)).map(|(c, _)| c.clone()).collect();
+        if more.is_empty() {
+            break;
+        }
+        wanted.extend(more);
+    }
+    let line = |l: &str| {
+        let mut parts = l.splitn(4, ':').skip(1);
+        let (kind, glob) = (parts.next()?, parts.next()?);
+        is_wanted(&wanted, kind).then(|| glob.to_string())
+    };
+    Some(globs.lines().filter(|l| !l.starts_with('#')).filter_map(line).collect())
+}
+
 /// Cuántas son recomendadas y todas ellas, con esas delante.
 pub type Choices = (usize, Vec<Program>);
 
@@ -123,22 +159,36 @@ impl Program {
     pub fn launch(&self, path: &Path) -> Result<()> {
         let command = self.command(path)?;
         let (program, args) = command.split_first().context("La aplicación no dice cómo se abre.")?;
-        let mut child = Command::new(program)
-            .args(args)
-            .current_dir(path.parent().unwrap_or(Path::new("/")))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            // En su propio grupo: cerrar esta ventana no la cierra a ella.
-            .process_group(0)
-            .spawn()
-            .with_context(|| format!("No se pudo abrir «{}»", self.name))?;
-        std::thread::spawn(move || child.wait());
-        Ok(())
+        let dir = path.parent().unwrap_or(Path::new("/"));
+        spawn(program, args, dir).with_context(|| format!("No se pudo abrir «{}»", self.name))
     }
 }
 
-fn dirs(name: &str, usual: &str) -> Vec<PathBuf> {
+/// Abre la terminal en esa carpeta: la de esta familia o, si no está, la del
+/// sistema. Todas empiezan en la carpeta desde la que se lanzan.
+pub fn terminal(dir: &Path) -> Result<()> {
+    const KNOWN: [&str; 8] =
+        ["term-rs", "xdg-terminal-exec", "x-terminal-emulator", "cosmic-term", "konsole", "kitty", "foot", "alacritty"];
+    let program = KNOWN.into_iter().find_map(find_program).context("No se encuentra ninguna terminal.")?;
+    spawn(program.as_os_str(), &[], dir).context("No se pudo abrir la terminal")
+}
+
+/// Lanza un programa aparte, desde esa carpeta.
+fn spawn(program: &OsStr, args: &[OsString], dir: &Path) -> Result<()> {
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // En su propio grupo: cerrar esta ventana no la cierra a ella.
+        .process_group(0)
+        .spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+pub fn dirs(name: &str, usual: &str) -> Vec<PathBuf> {
     let value = std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| usual.into());
     value.split(':').map(PathBuf::from).filter(|p| p.is_absolute()).collect()
 }
@@ -412,6 +462,22 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn los_nombres_de_un_tipo_y_los_que_incluye() {
+        let dir = crate::test_dir("tipos-de-filtro");
+        fs::write(dir.join("globs2"), "# x\n50:image/png:*.png\n50:image/jpeg:*.jpg\n50:text/plain:*.txt\n50:text/css:*.css\n50:application/json:*.json\n50:application/x-otro:*.otro\n").unwrap();
+        fs::write(dir.join("subclasses"), "application/x-otro application/json\napplication/json text/plain\n").unwrap();
+        fs::write(dir.join("aliases"), "image/jpg image/jpeg\n").unwrap();
+        let globs = |kinds: &[&str]| globs_in(std::slice::from_ref(&dir), &kinds.iter().map(|k| k.to_string()).collect::<Vec<_>>());
+        assert_eq!(globs(&["image/*"]).unwrap(), ["*.png", "*.jpg"]);
+        assert_eq!(globs(&["image/jpg"]).unwrap(), ["*.jpg"]);
+        assert_eq!(globs(&["text/plain"]).unwrap(), ["*.txt", "*.css", "*.json", "*.otro"]);
+        assert_eq!(globs(&["application/json"]).unwrap(), ["*.json", "*.otro"]);
+        assert_eq!(globs(&["image/png", "*/*"]), None);
+        assert!(globs(&["no/existe"]).unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     fn program(exec: &str) -> Program {
         Program { id: "x.desktop".into(), name: "Mi app".into(), icon: String::new(), exec: exec.into(), terminal: false, file: "/x.desktop".into() }
     }
@@ -538,5 +604,19 @@ mod tests {
             }
         }
         assert_eq!(bad, 0);
+    }
+
+    #[test]
+    fn se_lanza_desde_la_carpeta() {
+        let dir = crate::test_dir("desde-la-carpeta");
+        spawn(OsStr::new("sh"), &["-c".into(), "pwd -P > uno; mv uno dos".into()], &dir).unwrap();
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !dir.join("dos").exists() {
+            assert!(std::time::Instant::now() < limit);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(fs::read_to_string(dir.join("dos")).unwrap().trim(), fs::canonicalize(&dir).unwrap().to_str().unwrap());
+        assert!(spawn(OsStr::new("sh"), &[], &dir.join("no-está")).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

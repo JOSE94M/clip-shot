@@ -1,0 +1,10 @@
+[Unit]
+Description=Elegir archivos para otras aplicaciones (files-rs)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.impl.portal.desktop.files_rs
+ExecStart=/usr/bin/files-rs portal
+NoNewPrivileges=yes
