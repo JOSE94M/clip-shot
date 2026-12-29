@@ -159,19 +159,33 @@ impl Program {
     pub fn launch(&self, path: &Path) -> Result<()> {
         let command = self.command(path)?;
         let (program, args) = command.split_first().context("La aplicación no dice cómo se abre.")?;
-        let mut child = Command::new(program)
-            .args(args)
-            .current_dir(path.parent().unwrap_or(Path::new("/")))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            // En su propio grupo: cerrar esta ventana no la cierra a ella.
-            .process_group(0)
-            .spawn()
-            .with_context(|| format!("No se pudo abrir «{}»", self.name))?;
-        std::thread::spawn(move || child.wait());
-        Ok(())
+        let dir = path.parent().unwrap_or(Path::new("/"));
+        spawn(program, args, dir).with_context(|| format!("No se pudo abrir «{}»", self.name))
     }
+}
+
+/// Abre la terminal en esa carpeta: la de esta familia o, si no está, la del
+/// sistema. Todas empiezan en la carpeta desde la que se lanzan.
+pub fn terminal(dir: &Path) -> Result<()> {
+    const KNOWN: [&str; 8] =
+        ["term-rs", "xdg-terminal-exec", "x-terminal-emulator", "cosmic-term", "konsole", "kitty", "foot", "alacritty"];
+    let program = KNOWN.into_iter().find_map(find_program).context("No se encuentra ninguna terminal.")?;
+    spawn(program.as_os_str(), &[], dir).context("No se pudo abrir la terminal")
+}
+
+/// Lanza un programa aparte, desde esa carpeta.
+fn spawn(program: &OsStr, args: &[OsString], dir: &Path) -> Result<()> {
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // En su propio grupo: cerrar esta ventana no la cierra a ella.
+        .process_group(0)
+        .spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 pub fn dirs(name: &str, usual: &str) -> Vec<PathBuf> {
@@ -590,5 +604,19 @@ mod tests {
             }
         }
         assert_eq!(bad, 0);
+    }
+
+    #[test]
+    fn se_lanza_desde_la_carpeta() {
+        let dir = crate::test_dir("desde-la-carpeta");
+        spawn(OsStr::new("sh"), &["-c".into(), "pwd -P > uno; mv uno dos".into()], &dir).unwrap();
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !dir.join("dos").exists() {
+            assert!(std::time::Instant::now() < limit);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(fs::read_to_string(dir.join("dos")).unwrap().trim(), fs::canonicalize(&dir).unwrap().to_str().unwrap());
+        assert!(spawn(OsStr::new("sh"), &[], &dir.join("no-está")).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

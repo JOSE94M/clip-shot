@@ -1251,3 +1251,27 @@ fn en_una_carpeta_llena_tambien_se_puede_crear_otra() {
     assert!(s.root.join("Carpeta nueva 2").is_dir());
     save(&mut s, "lado");
 }
+
+#[test]
+fn la_terminal_se_ofrece_donde_tiene_sentido() {
+    let mut s = Screen::new("terminal");
+    fs::write(s.root.join("nota.txt"), "x").unwrap();
+    s.key(CTRL, Key::R);
+    let offered = |s: &mut Screen, item: Option<Item>| {
+        let found = s.app.options(item).into_iter().find_map(|o| match o.2 {
+            Action::Terminal(dir) => Some(dir),
+            _ => None,
+        });
+        found.map(|dir| dir.strip_prefix(&s.root).unwrap().to_path_buf())
+    };
+    let item = |name: &str, kind| Some(Item { path: s.root.join(name), kind, side: false });
+    let (file, folder) = (item("nota.txt", Kind::Text), item("a", Kind::Folder));
+    // En la carpeta que se ve o, sobre otra carpeta, en esa.
+    assert_eq!(offered(&mut s, None), Some("".into()));
+    assert_eq!(offered(&mut s, file.clone()), Some("".into()));
+    assert_eq!(offered(&mut s, folder), Some("a".into()));
+    // Buscando no hay una carpeta en la que se esté.
+    s.key(CTRL, Key::F);
+    assert_eq!(s.app.terminal_here(), None);
+    assert_eq!(offered(&mut s, file), None);
+}

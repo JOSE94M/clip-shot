@@ -115,6 +115,8 @@ pub enum Action {
     Enter(PathBuf),
     Open(PathBuf),
     OpenWith(PathBuf),
+    /// Una terminal en esa carpeta.
+    Terminal(PathBuf),
     BackTo(PathBuf),
     Up,
     History(bool),
@@ -588,6 +590,7 @@ impl Files {
             }
             Action::Enter(dir) => self.enter(dir),
             Action::Open(path) => self.open(path),
+            Action::Terminal(dir) => self.opening.push(background(&self.waker, move || open::terminal(&dir))),
             Action::OpenWith(path) => {
                 let file = path.clone();
                 let incoming = Some(background(&self.waker, move || open::programs(&file)));
@@ -1474,6 +1477,7 @@ impl Files {
             }
         } else if !writing {
             let tabs = self.tabs.len();
+            let here = self.terminal_here();
             let mut on = |m, k, action: Action| {
                 if hit(m, k) {
                     actions.push(action);
@@ -1489,6 +1493,9 @@ impl Files {
             on(ctrl, Key::Z, Action::Undo);
             on(ctrl, Key::F, Action::Search);
             on(none, Key::F2, Action::Rename);
+            if let Some(dir) = here {
+                on(none, Key::F4, Action::Terminal(dir));
+            }
             on(Modifiers::SHIFT, Key::Delete, Action::Delete);
             on(none, Key::Delete, Action::Trash);
             on(alt, Key::Enter, Action::Properties);
@@ -1627,6 +1634,13 @@ impl Files {
 
     /// Lo que se puede hacer con lo elegido o, sin elemento, en la carpeta.
     /// Un nombre vacío es una raya.
+    /// La carpeta que se usa, si tiene sentido abrir ahí una terminal.
+    fn terminal_here(&mut self) -> Option<PathBuf> {
+        let tab = self.tab();
+        let dir = tab.active().dir.clone();
+        (tab.search.is_none() && self.chooser.is_none() && self.jobs.trashed(&dir).is_none()).then_some(dir)
+    }
+
     fn options(&mut self, item: Option<Item>) -> Vec<(&'static str, &'static str, Action)> {
         const LINE: (&str, &str, Action) = ("", "", Action::Reload);
         if self.chooser.is_some() {
@@ -1642,6 +1656,7 @@ impl Files {
                 ("Pegar", "Ctrl+V", Action::Paste),
                 ("Deshacer", "Ctrl+Z", Action::Undo),
                 LINE,
+                ("Abrir en una terminal", "F4", Action::Terminal(self.tab().active().dir.clone())),
                 ("Elegir todo", "Ctrl+A", Action::SelectAll),
                 ("Propiedades", "Alt+Intro", Action::Properties),
             ];
@@ -1651,6 +1666,9 @@ impl Files {
             out.push(("Abrir", "Intro", Action::Go(item.path.clone())));
             out.push(("Abrir al lado", "", Action::Enter(item.path.clone())));
             out.push(("Abrir en otra pestaña", "", Action::NewTab(item.path.clone())));
+            if self.jobs.trashed(&item.path).is_none() {
+                out.push(("Abrir en una terminal", "", Action::Terminal(item.path.clone())));
+            }
             out.push(LINE);
         } else if !many {
             out.push(("Abrir", "Intro", Action::Open(item.path.clone())));
@@ -1689,6 +1707,9 @@ impl Files {
             out.push(LINE);
             out.push(("Carpeta nueva aquí", "Ctrl+Mayús+N", Action::NewFolder));
             out.push(("Pegar aquí", "Ctrl+V", Action::Paste));
+            if let Some(dir) = self.terminal_here() {
+                out.push(("Terminal aquí", "F4", Action::Terminal(dir)));
+            }
         }
         out.extend([LINE, ("Propiedades", "Alt+Intro", Action::Properties)]);
         out
