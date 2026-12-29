@@ -25,11 +25,13 @@ pub struct Config {
     pub ctrl_v: bool,
     /// La lista de terminales, a la izquierda.
     pub list: bool,
+    /// El historial de órdenes, a la derecha.
+    pub commands: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { font: String::new(), size: 15.0, scheme: 0, history: 10_000, ctrl_v: true, list: true }
+        Self { font: String::new(), size: 15.0, scheme: 0, history: 10_000, ctrl_v: true, list: true, commands: false }
     }
 }
 
@@ -59,7 +61,7 @@ impl Config {
     }
 
     fn keep_at(&self, path: &Path, before: &Self) -> Result<()> {
-        if (self.size, self.list) == (before.size, before.list) {
+        if (self.size, self.list, self.commands) == (before.size, before.list, before.commands) {
             return Ok(());
         }
         let mut saved = Self::read(path)?;
@@ -68,6 +70,9 @@ impl Config {
         }
         if self.list != before.list {
             saved.list = self.list;
+        }
+        if self.commands != before.commands {
+            saved.commands = self.commands;
         }
         ui_kit::write_config(path, &saved)
     }
@@ -162,7 +167,9 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+Mayús+W", "Cerrar la terminal"),
     ("Ctrl+Tab", "Terminal siguiente; con Mayús, la anterior"),
     ("Ctrl+Mayús+L", "Mostrar u ocultar la lista"),
-    ("Ctrl+Mayús+F", "Buscar"),
+    ("Ctrl+Mayús+R", "Cambiarle el nombre; también con doble clic en la lista"),
+    ("Ctrl+Mayús+H", "Historial: buscar una orden y pegarla"),
+    ("Ctrl+Mayús+F", "Buscar en lo que ha salido"),
     ("Ctrl+Mayús+C", "Copiar lo seleccionado"),
     ("Mayús+Re Pág / Av Pág", "Subir y bajar"),
     ("Mayús con el ratón", "Seleccionar dentro de un programa"),

@@ -83,6 +83,8 @@ impl EventListener for Listener {
 
 pub struct Session {
     pub id: u64,
+    /// El nombre que se le ha puesto. Vacío, el de la carpeta.
+    pub title: String,
     pub term: Arc<FairMutex<Term<Listener>>>,
     pub asked: Receiver<Asked>,
     pub size: WindowSize,
@@ -117,7 +119,19 @@ pub fn term_config(history: usize) -> Config {
 
 impl Session {
     pub fn start(id: u64, launch: &Launch, size: WindowSize, waker: Wake) -> Result<Self> {
-        let env = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "term-rs")];
+        // Que bash apunte cada orden al acabarla y no al cerrar: así sale en el
+        // panel del historial y en las demás terminales.
+        let prompt = match std::env::var("PROMPT_COMMAND") {
+            Ok(own) if !own.trim().is_empty() && !own.contains("history -a") => format!("{own}\nhistory -a"),
+            Ok(own) if !own.trim().is_empty() => own,
+            _ => "history -a".into(),
+        };
+        let env = [
+            ("TERM", "xterm-256color"),
+            ("COLORTERM", "truecolor"),
+            ("TERM_PROGRAM", "term-rs"),
+            ("PROMPT_COMMAND", &prompt),
+        ];
         let options = tty::Options {
             shell: launch.command.split_first().map(|(program, args)| tty::Shell::new(program.clone(), args.to_vec())),
             working_directory: launch.dir.clone(),
@@ -138,6 +152,7 @@ impl Session {
         let dir = launch.dir.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| "/".into());
         let mut session = Self {
             id,
+            title: String::new(),
             term,
             asked,
             size,
@@ -276,8 +291,11 @@ impl Session {
         self.busy_with()
     }
 
-    /// Nombre corto: el de la carpeta.
+    /// El que se le ha puesto o, si no, el de la carpeta.
     pub fn name(&self) -> String {
+        if !self.title.is_empty() {
+            return self.title.clone();
+        }
         let home = std::env::var_os("HOME").map(PathBuf::from);
         match self.dir.file_name() {
             _ if home.as_deref() == Some(&self.dir) => "Carpeta personal".into(),

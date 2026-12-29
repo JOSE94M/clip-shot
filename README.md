@@ -78,11 +78,15 @@ El ojo de la barra o Ctrl+H enseñan y esconden los archivos ocultos, también a
 | Ctrl+Mayús+T, Ctrl+Mayús+W | Abrir otra en la misma carpeta, cerrar |
 | Ctrl+Tab | La siguiente; con Mayús, la anterior |
 | Ctrl+Mayús+L | Mostrar u ocultar la lista |
+| Ctrl+Mayús+R | Ponerle nombre; también con doble clic en la lista |
+| Ctrl+Mayús+H | Historial a la derecha: busca, y al pinchar una orden la pega sin ejecutarla |
 | Ctrl+Mayús+F | Buscar en lo que ha salido |
 | Ctrl+Mayús+C, Ctrl+Mayús+V | Copiar y pegar; el botón derecho y Ctrl+V también pegan |
 | Ctrl y `+`, `-` o la rueda | Tamaño de la letra |
 
 Pregunta antes de cerrar algo en marcha y antes de pegar varias líneas que se ejecutarían solas. Ctrl+V se puede dejar para los programas en Ajustes → Uso. Los emojis salen en un color.
+
+El historial es el de bash (`~/.bash_history`), sin repetir y aunque haya erratas en lo que se busca. Cada orden se apunta al acabar, no al cerrar la terminal. Con la configuración de Ubuntu, las que empiezan por un espacio no se guardan.
 
 ## Cómo está hecho
 
@@ -90,7 +94,7 @@ Pregunta antes de cerrar algo en marcha y antes de pegar varias líneas que se e
 - `clip/`: `core` (tipos y configuración), `wayland` (data-control, app activa, pegado), `storage` (SQLite e imágenes por hash), `ipc` (socket), `ui`, `app`.
 - `shot/`: `capture` (ext-image-copy-capture → wlr-screencopy → portal), `editor` (escena vectorial), `export`, `config`, `ui`, `app`.
 - `files/`: `app` (ventana), `index` (buscador de todo el disco), `ops` (copiar, mover, papelera y deshacer).
-- `term/`: `session` (el programa y su pantalla, con el motor de Alacritty), `grid` (pintar el texto), `window`.
+- `term/`: `session` (el programa y su pantalla, con el motor de Alacritty), `history` (órdenes de antes), `grid` (pintar el texto), `window`.
 - `pulso/`: CPU, GPU, RAM y red en el panel de COSMIC, en una ventana o en Waybar. Es un proyecto aparte que usa `ui-kit`.
 - `clock/`: `alerts` (tiempos y archivo), `schedule` (systemd), `window`, `ring` (aviso y sonido).
 

@@ -1,6 +1,6 @@
 //! La ventana entera sin escritorio, con programas de verdad dentro.
 
-use crate::{session::Launch, settings::Config, window::Window};
+use crate::{history::History, session::Launch, settings::Config, window::Window};
 use alacritty_terminal::{grid::Dimensions, index::Line, term::TermMode};
 use std::time::{Duration, Instant};
 use ui_kit::{
@@ -24,7 +24,9 @@ impl Bench {
     fn new(script: &str, ready: &str) -> Self {
         let command = ["sh", "-c", script].map(String::from).to_vec();
         let launch = Launch { dir: Some("/".into()), command, history: 1000 };
-        let app = Window::new(Config::default(), launch).unwrap();
+        let mut app = Window::new(Config::default(), launch).unwrap();
+        // El de verdad no: las pruebas no miran lo que ha escrito nadie.
+        app.commands.history = History::new("/nada".into());
         let ctx = egui::Context::default();
         ui_kit::dark_theme(&ctx);
         let mut bench = Self { app, ctx, pixels: vec![Color32::TRANSPARENT; SIZE[0] * SIZE[1]], frame: 0, kept: vec![] };
@@ -279,4 +281,75 @@ fn los_ajustes_se_dibujan() {
     std::thread::sleep(Duration::from_millis(100));
     assert!(!b.text().contains("secreto"));
     b.save("ajustes.png");
+}
+
+#[test]
+fn el_historial_se_busca_y_se_pega_sin_ejecutar() {
+    let path = std::env::temp_dir().join(format!("term-panel-{}", std::process::id()));
+    std::fs::write(&path, "cargo build --release\ngit push origin main\nls -la\n").unwrap();
+    let mut b = Bench::new("echo listo; cat", "listo");
+    b.app.commands.history = History::new(path.clone());
+    let wide = b.app.sessions[0].size.num_cols;
+    b.key(Key::H, COMMAND);
+    b.step(vec![]);
+    assert!(b.app.sessions[0].size.num_cols < wide - 20);
+    // Lo que se escribe va al buscador.
+    b.step(vec![Event::Text("gti".into())]);
+    b.step(vec![]);
+    b.save("historial.png");
+    b.key(Key::Enter, Modifiers::NONE);
+    b.wait("listo\ngit push origin main");
+    // `cat` lo repetiría si hubiera llegado un Intro.
+    std::thread::sleep(Duration::from_millis(100));
+    b.step(vec![]);
+    assert_eq!(b.text().matches("git push").count(), 1);
+    // El teclado ya es otra vez de la terminal, y el panel sigue abierto.
+    b.step(vec![Event::Text(" -f".into())]);
+    b.wait("git push origin main -f");
+    b.key(Key::Enter, Modifiers::NONE);
+    // Con el ratón: la última que se escribió, que lo buscado ya se ha quitado.
+    let first = pos2(SIZE[0] as f32 - 200.0, 44.0 + 10.0 + 34.0 + 23.0);
+    b.button(first, PointerButton::Primary, true);
+    b.button(first, PointerButton::Primary, false);
+    b.wait("ls -la");
+    b.key(Key::H, COMMAND);
+    b.step(vec![]);
+    assert_eq!(b.app.sessions[0].size.num_cols, wide);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn poner_nombre_a_una_terminal() {
+    let mut b = Bench::new("echo listo; cat", "listo");
+    b.key(Key::R, COMMAND);
+    b.step(vec![]);
+    b.step(vec![Event::Text("servidor".into())]);
+    b.key(Key::Enter, Modifiers::NONE);
+    b.step(vec![]);
+    assert_eq!(b.app.sessions[0].name(), "servidor");
+    // Esc lo deja como estaba.
+    b.key(Key::R, COMMAND);
+    b.step(vec![]);
+    b.step(vec![Event::Text("otro".into())]);
+    b.key(Key::Escape, Modifiers::NONE);
+    b.step(vec![]);
+    assert_eq!(b.app.sessions[0].name(), "servidor");
+    // Con doble clic, y vacío vuelve al de la carpeta.
+    let entry = pos2(90.0, 20.0);
+    for _ in 0..2 {
+        b.button(entry, PointerButton::Primary, true);
+        b.button(entry, PointerButton::Primary, false);
+    }
+    b.step(vec![]);
+    b.key(Key::Backspace, Modifiers::NONE);
+    b.key(Key::Enter, Modifiers::NONE);
+    b.step(vec![]);
+    assert_eq!(b.app.sessions[0].name(), "/");
+    // Y lo que se escriba después llega al programa.
+    b.step(vec![Event::Text("hola".into())]);
+    b.wait("listo\nhola");
+    assert!(!b.text().contains("servidor") && !b.text().contains("otro"));
+    // Al final: dibujarla aparte se lleva el foco.
+    b.key(Key::R, COMMAND);
+    b.save("nombre.png");
 }

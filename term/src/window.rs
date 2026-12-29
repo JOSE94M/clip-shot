@@ -2,6 +2,7 @@
 
 use crate::{
     grid::{self, Letters, Look, PAD, SCHEMES, Screen},
+    history::History,
     keys,
     session::{Asked, Launch, Session, literal, term_config},
     settings::{Config, Outcome, SIZES, Settings},
@@ -33,6 +34,9 @@ use ui_kit::{
 pub const SIZE: (u32, u32) = (1100, 700);
 const LIST: f32 = 212.0;
 const BAR: f32 = 44.0;
+const COMMANDS: f32 = 320.0;
+/// Lo que ocupa cada orden: dos líneas.
+const ROW: f32 = 46.0;
 const TEXT: [&str; 4] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"];
 
 const FOLDER: Icon = &[&[(0.02, 0.88), (0.02, 0.14), (0.36, 0.14), (0.48, 0.3), (0.98, 0.3), (0.98, 0.88), (0.02, 0.88)]];
@@ -44,6 +48,13 @@ const BRANCH: Icon = &[
 ];
 const PLUS: Icon = &[&[(0.5, 0.1), (0.5, 0.9)], &[(0.1, 0.5), (0.9, 0.5)]];
 const PANEL: Icon = &[&[(0.02, 0.1), (0.98, 0.1), (0.98, 0.9), (0.02, 0.9), (0.02, 0.1)], &[(0.36, 0.1), (0.36, 0.9)]];
+const CLOCK: Icon = &[
+    &[
+        (0.5, 0.04), (0.73, 0.1), (0.9, 0.27), (0.96, 0.5), (0.9, 0.73), (0.73, 0.9), (0.5, 0.96), (0.27, 0.9),
+        (0.1, 0.73), (0.04, 0.5), (0.1, 0.27), (0.27, 0.1), (0.5, 0.04),
+    ],
+    &[(0.5, 0.24), (0.5, 0.52), (0.7, 0.64)],
+];
 const CHECK: Icon = &[&[(0.1, 0.55), (0.38, 0.82), (0.9, 0.2)]];
 /// Un círculo sin cerrar: hay algo en marcha.
 const BUSY: Icon = &[&[
@@ -60,6 +71,8 @@ enum Act {
     Next,
     Previous,
     List,
+    Commands,
+    Rename,
     Find,
     Copy,
     Paste,
@@ -89,6 +102,17 @@ struct Find {
     missing: bool,
 }
 
+/// El panel de la derecha.
+pub struct Commands {
+    pub history: History,
+    text: String,
+    selected: usize,
+    /// Que se vea la elegida, aunque la lista esté en otro sitio.
+    reveal: bool,
+    /// Lo que se escribe va al buscador y no a la terminal.
+    typing: bool,
+}
+
 pub struct Window {
     pub config: Config,
     /// Los ajustes tal como están guardados.
@@ -107,6 +131,9 @@ pub struct Window {
     focused: bool,
     dialog: Option<Dialog>,
     find: Option<Find>,
+    pub commands: Commands,
+    /// La terminal a la que se le está poniendo nombre, y si acaba de empezar.
+    rename: Option<(u64, String, bool)>,
     settings: Option<Box<Settings>>,
     /// Última pulsación, cuántas seguidas van y si se está seleccionando.
     press: (Instant, Point, u8, bool),
@@ -140,6 +167,8 @@ impl Window {
             focused: true,
             dialog: None,
             find: None,
+            commands: Commands { history: History::of_bash(), text: String::new(), selected: 0, reveal: false, typing: false },
+            rename: None,
             settings: None,
             press: (Instant::now(), Point::default(), 0, false),
             told: None,
@@ -194,6 +223,7 @@ impl Window {
             return;
         }
         self.sessions.remove(index);
+        self.rename = None;
         let active = if self.active > index { self.active - 1 } else { self.active };
         let active = active.min(self.sessions.len() - 1);
         if index == self.active {
@@ -215,8 +245,21 @@ impl Window {
             Act::Next => self.show((self.active + 1) % count),
             Act::Previous => self.show((self.active + count - 1) % count),
             Act::List => self.config.list = !self.config.list,
+            Act::Commands => {
+                self.config.commands = !self.config.commands;
+                self.commands.typing = self.config.commands;
+                (self.commands.selected, self.commands.reveal) = (0, true);
+                self.find = None;
+            }
+            Act::Rename => {
+                self.config.list = true;
+                self.rename = Some((self.session().id, self.session().name(), true));
+            }
             Act::Find if self.find.is_some() => self.find = None,
-            Act::Find => self.find = Some(Find { text: String::new(), regex: None, missing: false }),
+            Act::Find => {
+                self.commands.typing = false;
+                self.find = Some(Find { text: String::new(), regex: None, missing: false });
+            }
             Act::Copy => {
                 if let Some(text) = self.session().selected() {
                     self.copy(text);
@@ -339,6 +382,7 @@ impl Window {
         if !inside {
             return;
         }
+        self.commands.typing = false;
         // Con Mayús, el ratón es de la terminal aunque el programa lo use.
         if mode.intersects(TermMode::MOUSE_MODE) && !m.shift {
             let code = match button {
@@ -401,11 +445,16 @@ impl Window {
         }
     }
 
+    /// Lo que se escribe es para el programa y no para un campo de la ventana.
+    fn ours(&self) -> bool {
+        self.find.is_none() && self.rename.is_none() && !self.commands.typing
+    }
+
     fn events(&mut self, ui: &egui::Ui) {
         let events = ui.input(|i| i.events.clone());
         for event in events {
             // Lo que se escribe es del texto, salvo que haya algo delante.
-            let ours = self.dialog.is_none() && self.settings.is_none() && self.find.is_none();
+            let ours = self.dialog.is_none() && self.settings.is_none() && self.ours();
             match event {
                 Event::Key { key, pressed: true, modifiers, repeat, .. } => {
                     if self.dialog.is_none()
@@ -448,9 +497,9 @@ impl Window {
         ui.painter().rect_filled(area, 0.0, p.field);
         let button = Rect::from_min_max(pos2(area.min.x + 8.0, area.max.y - 48.0), area.max - vec2(8.0, 8.0));
         let inner = Rect::from_min_max(area.min + vec2(8.0, 8.0), pos2(area.max.x - 4.0, button.min.y - 8.0));
-        let (mut show, mut close) = (None, None);
+        let (mut show, mut close, mut rename, mut edit) = (None, None, None, None);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut child, |ui| {
+        egui::ScrollArea::vertical().id_salt("terminales").auto_shrink([false, false]).show(&mut child, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for (i, session) in self.sessions.iter().enumerate() {
                 let (r, response) = ui.allocate_exact_size(vec2(ui.available_width() - 4.0, 50.0), Sense::click());
@@ -463,12 +512,22 @@ impl Window {
                 let (icon, tint, detail) = match (&session.running, session.news) {
                     (Some((name, since)), _) => (BUSY, WORKING, format!("{name} · {}", spoken(since.elapsed()))),
                     (None, true) => (CHECK, p.highlight, "ha terminado".into()),
+                    (None, false) if !session.title.is_empty() => (PROMPT, p.muted, short(&session.dir)),
                     (None, false) => (PROMPT, p.muted, parent(&session.dir)),
                 };
                 icons::paint(ui.painter(), Rect::from_center_size(r.left_center() + vec2(20.0, 0.0), vec2(14.0, 14.0)), icon, tint);
                 let width = cross.min.x - r.min.x - 42.0;
                 let top = if detail.is_empty() { 16.0 } else { 8.0 };
-                line(ui, r.min + vec2(38.0, top), width, &session.name(), 14.0, if on { p.text } else { p.muted });
+                if let Some((_, text, new)) = self.rename.as_mut().filter(|r| r.0 == session.id) {
+                    let place = Rect::from_min_size(r.min + vec2(34.0, 5.0), vec2(width, 20.0));
+                    match name_field(ui, place, text, new) {
+                        Some(true) => rename = Some((i, std::mem::take(text))),
+                        Some(false) => rename = Some((i, session.title.clone())),
+                        None => {}
+                    }
+                } else {
+                    line(ui, r.min + vec2(38.0, top), width, &session.name(), 14.0, if on { p.text } else { p.muted });
+                }
                 line(ui, r.min + vec2(38.0, 27.0), width, &detail, 12.0, p.muted);
                 // Tiene su sitio aunque no se vea: nunca tapa el nombre.
                 if on || over {
@@ -485,8 +544,18 @@ impl Window {
                 if response.clicked() {
                     show = Some(i);
                 }
+                if response.on_hover_text("Doble clic para cambiarle el nombre").double_clicked() {
+                    edit = Some((session.id, session.name(), true));
+                }
             }
         });
+        if let Some((i, name)) = rename {
+            self.sessions[i].title = name.trim().chars().take(60).collect();
+            self.rename = None;
+        }
+        if edit.is_some() {
+            self.rename = edit;
+        }
         let response = ui.interact(button, Id::unique("nueva"), Sense::click());
         ui.painter().rect_filled(button, 10.0, if response.hovered() { p.highlight } else { p.accent });
         let text = ui.painter().layout_no_wrap("Terminal nueva".into(), FontId::proportional(14.0), p.on_accent);
@@ -533,6 +602,9 @@ impl Window {
         }
         if button(ui, Some(icons::SEARCH), "Buscar (Ctrl+Mayús+F)", self.find.is_some()) {
             self.act(Act::Find);
+        }
+        if button(ui, Some(CLOCK), "Historial de órdenes (Ctrl+Mayús+H)", self.config.commands) {
+            self.act(Act::Commands);
         }
         if button(ui, Some(PANEL), "Lista de terminales (Ctrl+Mayús+L)", self.config.list) {
             self.act(Act::List);
@@ -591,6 +663,87 @@ impl Window {
         }
         if close {
             self.find = None;
+        }
+    }
+
+    /// Las órdenes de antes: al pinchar una se pega, y ejecutarla es cosa de
+    /// quien la lee.
+    fn commands_panel(&mut self, ui: &mut egui::Ui, area: Rect) {
+        let p = palette();
+        self.commands.history.refresh();
+        ui.painter().rect_filled(area, 0.0, p.field);
+        let Commands { history, text, selected, reveal, typing } = &mut self.commands;
+        let free = self.dialog.is_none() && self.rename.is_none();
+        let (mut chosen, mut close) = (None, false);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area.shrink2(vec2(10.0, 10.0))));
+        let ui = &mut child;
+        let field = egui::TextEdit::singleline(text).hint_text("Buscar en el historial").background_color(p.card).desired_width(f32::INFINITY);
+        let field = ui.add(field.id(Id::unique("historial")).margin(vec2(8.0, 6.0)));
+        *typing |= field.is_pointer_button_down_on() && free;
+        if *typing && free {
+            field.request_focus();
+            ui.input_mut(|i| {
+                close = i.consume_key(Modifiers::NONE, Key::Escape);
+                if i.consume_key(Modifiers::NONE, Key::Enter) {
+                    chosen = Some(*selected);
+                }
+                let (up, down) =
+                    (i.count_and_consume_key(Modifiers::NONE, Key::ArrowUp), i.count_and_consume_key(Modifiers::NONE, Key::ArrowDown));
+                *reveal |= up + down > 0;
+                *selected = (*selected + down).saturating_sub(up);
+            });
+        }
+        if field.changed() {
+            history.search(text);
+            (*selected, *reveal) = (0, true);
+        }
+        *selected = (*selected).min(history.len().saturating_sub(1));
+        ui.add_space(4.0);
+        if history.len() == 0 {
+            let why = if text.trim().is_empty() { "Aún no hay órdenes guardadas" } else { "No aparece ninguna" };
+            ui.label(egui::RichText::new(why).color(p.muted));
+        }
+        egui::ScrollArea::vertical().id_salt("órdenes").auto_shrink([false, false]).show_viewport(ui, |ui, view| {
+            ui.set_height(history.len() as f32 * ROW);
+            let origin = ui.max_rect().min;
+            let width = ui.max_rect().width() - 4.0;
+            let place = |i: usize| Rect::from_min_size(origin + vec2(0.0, i as f32 * ROW), vec2(width, ROW - 2.0));
+            if std::mem::take(reveal) {
+                ui.scroll_to_rect(place(*selected), None);
+            }
+            let first = (view.min.y / ROW).max(0.0) as usize;
+            for i in first..((view.max.y / ROW).ceil() as usize).min(history.len()) {
+                let (r, Some(command)) = (place(i), history.get(i)) else { continue };
+                let response = ui.interact(r, Id::unique(("orden", i)), Sense::click());
+                if response.hovered() || (*typing && i == *selected) {
+                    ui.painter().rect_filled(r, 8.0, p.card);
+                }
+                let mut job = LayoutJob::simple(command.into(), FontId::monospace(13.0), p.text, width - 16.0);
+                job.wrap.max_rows = 2;
+                job.wrap.break_anywhere = true;
+                let galley = ui.painter().layout_job(job);
+                let cut = galley.elided;
+                ui.painter().galley(pos2(r.min.x + 8.0, r.center().y - galley.size().y / 2.0), galley, p.text);
+                if response.clicked() {
+                    chosen = Some(i);
+                }
+                if cut {
+                    response.on_hover_text(command);
+                }
+            }
+        });
+        let command = chosen.and_then(|i| self.commands.history.get(i)).map(String::from);
+        if close {
+            self.act(Act::Commands);
+        }
+        if let Some(command) = command {
+            self.commands.typing = false;
+            if !std::mem::take(&mut self.commands.text).is_empty() {
+                self.commands.history.search("");
+                (self.commands.selected, self.commands.reveal) = (0, true);
+            }
+            self.find = None;
+            self.paste(command);
         }
     }
 
@@ -674,7 +827,7 @@ impl Window {
             Outcome::Saved => {
                 let list = self.config.list;
                 self.saved = settings.config.clone();
-                self.config = Config { list, ..self.saved.clone() };
+                self.config = Config { list, commands: self.config.commands, ..self.saved.clone() };
                 for session in &self.sessions {
                     session.term.lock().set_options(term_config(self.config.history));
                 }
@@ -722,7 +875,7 @@ impl App for Window {
             session.take_fresh();
             let look = Look {
                 scheme: &SCHEMES[self.config.scheme].1,
-                focused: self.focused && self.dialog.is_none(),
+                focused: self.focused && self.dialog.is_none() && self.rename.is_none() && !self.commands.typing,
                 search: self.find.as_mut().and_then(|f| f.regex.as_mut()),
             };
             self.screen.collect(&session.term.lock(), look, now);
@@ -773,13 +926,19 @@ impl App for Window {
 
         let whole = ui.ctx().content_rect();
         // En una ventana estrecha manda el texto.
-        let list = if self.config.list && whole.width() >= 480.0 { LIST } else { 0.0 };
+        let commands = self.config.commands && self.settings.is_none();
+        let commands = if commands { COMMANDS.min(whole.width() / 2.0) } else { 0.0 };
+        self.commands.typing &= commands > 0.0;
+        let list = if self.config.list && whole.width() - commands >= 480.0 { LIST } else { 0.0 };
+        if list == 0.0 {
+            self.rename = None;
+        }
         let rest = Rect::from_min_max(pos2(whole.min.x + list, whole.min.y), whole.max);
         let bar = Rect::from_min_size(rest.min, vec2(rest.width(), BAR));
         let find = if self.find.is_some() && self.settings.is_none() { BAR } else { 0.0 };
-        self.area = Rect::from_min_max(pos2(rest.min.x, bar.max.y + find + 6.0), whole.max - vec2(0.0, 6.0));
+        self.area = Rect::from_min_max(pos2(rest.min.x, bar.max.y + find + 6.0), whole.max - vec2(commands, 6.0));
         let text = ui.interact(self.area, Id::unique("texto"), Sense::click_and_drag());
-        if self.settings.is_none() && self.find.is_none() {
+        if self.settings.is_none() && self.ours() {
             // Tabulador y flechas son del programa, no para pasar entre botones.
             text.request_focus();
             let all = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
@@ -790,7 +949,10 @@ impl App for Window {
         }
         self.bar(ui, bar);
         if find > 0.0 {
-            self.find_bar(ui, Rect::from_min_size(pos2(rest.min.x, bar.max.y), vec2(rest.width(), find)));
+            self.find_bar(ui, Rect::from_min_size(pos2(rest.min.x, bar.max.y), vec2(rest.width() - commands, find)));
+        }
+        if commands > 0.0 {
+            self.commands_panel(ui, Rect::from_min_max(pos2(whole.max.x - commands, bar.max.y), whole.max));
         }
         if self.settings.is_some() {
             self.show_settings(ui, self.area);
@@ -842,6 +1004,8 @@ fn shortcut(key: Key, m: Modifiers, ctrl_v: bool) -> Option<Act> {
         (true, true, Key::T) => Act::New,
         (true, true, Key::W) => Act::Close,
         (true, true, Key::L) => Act::List,
+        (true, true, Key::H) => Act::Commands,
+        (true, true, Key::R) => Act::Rename,
         (true, true, Key::F) => Act::Find,
         (true, true, Key::C) => Act::Copy,
         (true, true, Key::V) | (false, true, Key::Insert) => Act::Paste,
@@ -857,6 +1021,23 @@ fn shortcut(key: Key, m: Modifiers, ctrl_v: bool) -> Option<Act> {
         (false, true, Key::End) => Act::Scroll(Scroll2::Bottom),
         _ => return None,
     })
+}
+
+/// El campo del nombre. Al acabar devuelve si vale lo escrito.
+fn name_field(ui: &mut egui::Ui, place: Rect, text: &mut String, new: &mut bool) -> Option<bool> {
+    let id = Id::unique("nombre");
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(place));
+    let field = child.add(egui::TextEdit::singleline(text).id(id).desired_width(place.width()).char_limit(60));
+    if std::mem::take(new) {
+        // Con todo marcado, escribir lo sustituye.
+        let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        let all = egui::text::CCursorRange::two(egui::text::CCursor::default(), egui::text::CCursor::new(text.chars().count()));
+        state.cursor.set_char_range(Some(all));
+        state.store(ui.ctx(), id);
+        field.request_focus();
+        return None;
+    }
+    (!field.has_focus()).then(|| !ui.input(|i| i.key_pressed(Key::Escape)))
 }
 
 /// Una línea que, si no cabe, acaba en puntos suspensivos. Devuelve su ancho.

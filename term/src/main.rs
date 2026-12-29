@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod grid;
+mod history;
 mod keys;
 mod session;
 mod settings;
