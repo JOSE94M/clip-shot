@@ -69,6 +69,8 @@ Comprimir y extraer, las miniaturas de PDF y vídeo, los USB y las carpetas de r
 
 Ctrl y la rueda, o Ctrl y `+` o `-`, cambian el tamaño de los archivos entre el 80 y el 300 %, y Ctrl+0 vuelve al normal. Se recuerda para la próxima vez y también está en Ajustes → Vista.
 
+Para crear una carpeta no hace falta un hueco: está el botón junto al número de elementos, el botón derecho sobre cualquier archivo o Ctrl+Mayús+N.
+
 El ojo de la barra o Ctrl+H enseñan y esconden los archivos ocultos, también al buscar. Se recuerda para la próxima vez.
 
 ## Cómo está hecho

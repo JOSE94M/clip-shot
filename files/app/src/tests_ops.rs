@@ -1204,3 +1204,50 @@ fn ajustes_de_sistema() {
         s.settle();
     }
 }
+
+#[test]
+fn en_una_carpeta_llena_tambien_se_puede_crear_otra() {
+    let mut s = Screen::new("llena");
+    (0..60).for_each(|i| fs::write(s.root.join(format!("{i:02}.txt")), "x").unwrap());
+    s.key(CTRL, Key::R);
+    s.painter = Some(ui_kit::Painter::default());
+    let shots = std::env::var("SNAPSHOT_DIR").ok();
+    let save = |s: &mut Screen, name: &str| {
+        if let Some(dir) = &shots {
+            s.save(&format!("{dir}/llena-{name}.png"));
+        }
+    };
+    // El botón de la cabecera, a la izquierda del número de elementos.
+    let button = (0..40).map(|n| pos2(WINDOW.x - 60.0 - 10.0 * n as f32, UP.y)).find(|at| {
+        s.click(*at);
+        s.app.dialog.is_some()
+    });
+    assert!(button.is_some());
+    s.key(NONE, Key::Enter);
+    assert!(s.root.join("Carpeta nueva").is_dir());
+    // Con el botón derecho en la cabecera y en los títulos sale el menú de la carpeta.
+    for at in [pos2(700.0, UP.y), pos2(700.0, FIRST.y - 36.0), pos2(300.0, FIRST.y - 36.0)] {
+        s.press(at, PointerButton::Secondary);
+        assert!(matches!(s.app.menu, Some((None, _))), "{at:?}");
+        s.key(NONE, Key::Escape);
+    }
+    // Y sobre un archivo están las dos cosas, y se crea aquí.
+    s.press(pos2(FIRST.x, FIRST.y + 200.0), PointerButton::Secondary);
+    let item = s.app.menu.clone().unwrap().0;
+    assert!(item.is_some());
+    let names: Vec<_> = s.app.options(item).into_iter().map(|o| o.0).collect();
+    assert!(names.contains(&"Carpeta nueva aquí") && names.contains(&"Pegar aquí"), "{names:?}");
+    save(&mut s, "menu");
+    s.key(NONE, Key::Escape);
+    // Con una al lado, cada botón crea en la suya.
+    s.app.apply(Action::Enter(s.root.join("a")), 0.0);
+    s.app.apply(Action::NewFolderIn { side: true }, 0.0);
+    s.settle();
+    s.key(NONE, Key::Enter);
+    assert!(s.root.join("a/Carpeta nueva").is_dir());
+    s.app.apply(Action::NewFolderIn { side: false }, 0.0);
+    s.settle();
+    s.key(NONE, Key::Enter);
+    assert!(s.root.join("Carpeta nueva 2").is_dir());
+    save(&mut s, "lado");
+}

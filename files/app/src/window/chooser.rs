@@ -320,6 +320,9 @@ impl Files {
             out.push(("Elegir", "Intro", Action::Open(path)));
             out.push(("Ver", "Espacio", Action::Preview));
         }
+        if self.tab().search.is_none() {
+            out.extend([("", "", Action::Reload), ("Carpeta nueva aquí", "Ctrl+Mayús+N", Action::NewFolder)]);
+        }
         out.extend([("", "", Action::Reload), properties]);
         out
     }

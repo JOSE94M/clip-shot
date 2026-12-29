@@ -124,9 +124,8 @@ impl View<'_> {
         let blank = ui.interact(area, Id::unique(("vacío", self.side)), Sense::CLICK);
         if let (true, Some(at)) = (blank.clicked(), blank.interact_pointer_pos()) {
             self.actions.push(Action::Blank { side: self.side, at });
-        } else if let (true, Some(at)) = (blank.clicked_by(PointerButton::Secondary), blank.interact_pointer_pos()) {
-            self.actions.push(Action::MenuHere { side: self.side, at });
         }
+        self.menu_here(&blank);
         if !pane.found && pane.error.is_none() {
             self.targets.push((area, pane.dir.clone()));
         }
@@ -251,6 +250,7 @@ impl View<'_> {
     /// Cabecera: subir, ruta y número de elementos.
     pub fn head(&mut self, ui: &Ui, head: Rect, pane: &Pane) {
         let (p, pal, side) = (ui.painter(), self.pal, self.side);
+        self.menu_here(&ui.interact(head, Id::unique(("cabecera", side)), Sense::CLICK));
         let mut x = head.left() + PAD;
         let mut right = head.right() - PAD;
         if side {
@@ -275,6 +275,12 @@ impl View<'_> {
         let width = p.layout_no_wrap(count.clone(), FontId::proportional(13.0), pal.muted).size().x;
         label(p, head.with_min_x(right - width - 1.0).with_max_x(right), &count, 13.0, pal.muted, Align::Max);
         right -= width + 10.0;
+        // Con la carpeta llena no queda dónde pulsar para crear otra.
+        let r = icon_button(ui, pos2(right - 16.0, head.center().y), look::NEW_FOLDER, if side { "crear al lado" } else { "crear" }, &pal, true);
+        if r.on_hover_text("Carpeta nueva (Ctrl+Mayús+N)").clicked() {
+            self.actions.push(Action::NewFolderIn { side });
+        }
+        right -= 42.0;
 
         let mut trail = trail(&pane.dir, side);
         // Si no cabe entera, sobran las de más arriba: la actual se ve siempre.
@@ -311,9 +317,17 @@ impl View<'_> {
         let rest = Rect::from_min_max(pos2(x, head.top() + 4.0), pos2(right, head.bottom() - 4.0));
         if !side && rest.width() > 8.0 {
             let r = ui.interact(rest, Id::unique("escribir ruta"), Sense::CLICK).on_hover_cursor(egui::CursorIcon::Text);
+            self.menu_here(&r);
             if r.on_hover_text("Escribir la ruta (Ctrl+L)").clicked() {
                 self.actions.push(Action::EditPath);
             }
+        }
+    }
+
+    /// El botón derecho en una zona sin archivos abre el menú de la carpeta.
+    fn menu_here(&mut self, r: &Response) {
+        if let (true, Some(at)) = (r.clicked_by(PointerButton::Secondary), r.interact_pointer_pos()) {
+            self.actions.push(Action::MenuHere { side: self.side, at });
         }
     }
 
@@ -391,6 +405,7 @@ impl View<'_> {
     fn titles(&mut self, ui: &Ui, rect: Rect, c: &Columns) {
         let (p, pal) = (ui.painter(), self.pal);
         p.rect_filled(rect, 0.0, pal.card);
+        self.menu_here(&ui.interact(rect, Id::unique(("columnas", self.side)), Sense::CLICK));
         let Order { by: now, descending, .. } = self.order;
         let mut title = |text: &str, by: By, x: f32, align: Align| {
             // La fuente no trae flechas: se dibujan, con su hueco a la derecha.
@@ -408,6 +423,7 @@ impl View<'_> {
             if let Some(icon) = sorted {
                 look::paint(p, Rect::from_center_size(pos2(end + 11.0, area.center().y), vec2(14.0, 14.0)), icon, pal.accent);
             }
+            self.menu_here(&r);
             // Los resultados van por parecido.
             if r.clicked() && c.found.is_none() {
                 self.actions.push(Action::Sort(by));

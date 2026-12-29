@@ -84,6 +84,8 @@ pub enum Action {
     Clip { cut: bool },
     Paste,
     NewFolder,
+    /// Desde la cabecera de una de las dos carpetas a la vista.
+    NewFolderIn { side: bool },
     Rename,
     Trash,
     Delete,
@@ -487,6 +489,10 @@ impl Files {
                 if let Some(dir) = self.writable() {
                     self.dialog = Some(Dialog::new_folder(dir));
                 }
+            }
+            Action::NewFolderIn { side } => {
+                self.look_at(side);
+                self.apply(Action::NewFolder, now);
             }
             Action::Rename => {
                 let paths = self.selection();
@@ -1677,6 +1683,12 @@ impl Files {
                 }
                 out.push(("A la papelera", "Supr", Action::Trash));
             }
+        }
+        // Lo de la carpeta, también desde un archivo: puede no quedar hueco.
+        if self.tab().search.is_none() && self.jobs.trashed(&item.path).is_none() {
+            out.push(LINE);
+            out.push(("Carpeta nueva aquí", "Ctrl+Mayús+N", Action::NewFolder));
+            out.push(("Pegar aquí", "Ctrl+V", Action::Paste));
         }
         out.extend([LINE, ("Propiedades", "Alt+Intro", Action::Properties)]);
         out
