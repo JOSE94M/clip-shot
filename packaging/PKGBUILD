@@ -2,7 +2,7 @@
 # Para publicarlo en AUR hay que añadir la URL del repositorio en `source`.
 pkgbase=clip-shot
 pkgname=(clip-rs shot-rs clock-rs files-rs term-rs)
-pkgver=0.8.0
+pkgver=0.8.1
 pkgrel=1
 arch=(x86_64)
 license=(MIT)
