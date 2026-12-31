@@ -10,7 +10,11 @@ use clip_core::{ClipEvent, ClipboardBackend, Provider};
 use data_control::{Control, Device, Offer};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle,
@@ -32,6 +36,7 @@ pub struct WaylandClipboard {
     seat: WlSeat,
     keyboard: Option<ZwpVirtualKeyboardManagerV1>,
     focused: Arc<Mutex<Option<String>>>,
+    empty: Arc<AtomicBool>,
 }
 
 struct State {
@@ -39,6 +44,7 @@ struct State {
     toplevels: HashMap<ObjectId, toplevel::Toplevel>,
     cosmic_info: Option<toplevel::CosmicInfo>,
     focused: Arc<Mutex<Option<String>>>,
+    empty: Arc<AtomicBool>,
     jobs: mpsc::Sender<Job>,
     finished: bool,
 }
@@ -66,12 +72,14 @@ impl WaylandClipboard {
         let seat: WlSeat = globals.bind(&qh, 1..=7, ())?;
         let keyboard = globals.bind(&qh, 1..=1, ()).ok();
         let focused = Arc::new(Mutex::new(None));
+        let empty = Arc::new(AtomicBool::new(false));
         let (jobs, inbox) = mpsc::channel();
         let mut state = State {
             offers: HashMap::new(),
             toplevels: HashMap::new(),
             cosmic_info: None,
             focused: focused.clone(),
+            empty: empty.clone(),
             jobs,
             finished: false,
         };
@@ -106,7 +114,7 @@ impl WaylandClipboard {
                 }
             }
         })?;
-        Ok(Self { conn, qh, control, device, seat, keyboard, focused })
+        Ok(Self { conn, qh, control, device, seat, keyboard, focused, empty })
     }
 }
 
@@ -121,6 +129,10 @@ impl ClipboardBackend for WaylandClipboard {
     fn paste(&self, with_shift: bool) -> Result<()> {
         let manager = self.keyboard.as_ref().context("el compositor no permite teclado virtual")?;
         paste::press_paste(&self.conn, manager, &self.seat, &self.qh, with_shift)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.empty.load(Ordering::Relaxed)
     }
 
     fn focused_app(&self) -> Option<String> {
@@ -140,6 +152,7 @@ impl State {
     }
 
     fn selection(&mut self, offer: Option<Offer>) {
+        self.empty.store(offer.is_none(), Ordering::Relaxed);
         let Some(offer) = offer else {
             let _ = self.jobs.send(Job::Cleared);
             return;

@@ -16,6 +16,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+/// Lo que puede tardar un programa entre soltar lo que tenía copiado y poner lo
+/// nuevo. GTK lo hace así en cada copia.
+const SWAP: Duration = Duration::from_millis(200);
+
 pub struct Daemon {
     key: Key,
     store: Mutex<Store>,
@@ -165,8 +169,10 @@ impl Daemon {
             }
             ClipEvent::Ignored => *self.last.lock().unwrap() = None,
             ClipEvent::Cleared => {
+                std::thread::sleep(SWAP);
                 let last = *self.last.lock().unwrap();
-                if let Some(id) = last {
+                // Si ya hay otra cosa copiada, reponer lo anterior la taparía.
+                if let Some(id) = last.filter(|_| self.clipboard.is_empty()) {
                     self.offer(id, false)?;
                 }
             }
@@ -282,4 +288,60 @@ fn relee_limites_y_privacidad_sin_reiniciar() {
     std::fs::write(&path, "valor inválido").unwrap();
     assert_eq!(*live.get(), next);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn solo_repone_lo_anterior_si_no_se_ha_copiado_otra_cosa() {
+    #[derive(Clone, Default)]
+    struct Fake {
+        empty: Arc<AtomicBool>,
+        sets: Arc<Mutex<usize>>,
+    }
+    impl ClipboardBackend for Fake {
+        fn set(&self, _: Vec<String>, _: clip_core::Provider) -> Result<()> {
+            *self.sets.lock().unwrap() += 1;
+            Ok(())
+        }
+        fn paste(&self, _: bool) -> Result<()> {
+            Ok(())
+        }
+        fn is_empty(&self) -> bool {
+            self.empty.load(Ordering::Relaxed)
+        }
+        fn focused_app(&self) -> Option<String> {
+            None
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("clip-reponer-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake = Fake::default();
+    let daemon = Arc::new(Daemon {
+        key: [7; 32],
+        store: Mutex::new(Store::open(&dir, &[7; 32]).unwrap()),
+        config: Arc::new(LiveConfig::open(dir.join("config.toml")).unwrap()),
+        clipboard: Box::new(fake.clone()),
+        paused: AtomicBool::new(false),
+        popup: Mutex::new(None),
+        popup_closed: Condvar::new(),
+        last: Mutex::new(None),
+    });
+    let clip = Clip::Text { text: "uno".into(), html: None };
+    daemon.on_clipboard(ClipEvent::Copied { clip, app: None, secret: false }).unwrap();
+
+    // Suelta lo suyo y, mientras se espera, pone lo nuevo.
+    fake.empty.store(true, Ordering::Relaxed);
+    let other = fake.clone();
+    let copying = std::thread::spawn(move || {
+        std::thread::sleep(SWAP / 4);
+        other.empty.store(false, Ordering::Relaxed);
+    });
+    daemon.on_clipboard(ClipEvent::Cleared).unwrap();
+    copying.join().unwrap();
+    assert_eq!(*fake.sets.lock().unwrap(), 0);
+
+    // Se cierra y no queda nada copiado.
+    fake.empty.store(true, Ordering::Relaxed);
+    daemon.on_clipboard(ClipEvent::Cleared).unwrap();
+    assert_eq!(*fake.sets.lock().unwrap(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
 }

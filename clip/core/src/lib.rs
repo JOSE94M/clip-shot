@@ -133,7 +133,8 @@ pub enum ClipEvent {
     Copied { clip: Clip, app: Option<String>, secret: bool },
     /// Contenido vacío, demasiado grande o de un tipo que no se guarda.
     Ignored,
-    /// La aplicación dueña del portapapeles se ha cerrado.
+    /// El portapapeles se ha quedado vacío: su dueño se ha cerrado, o está
+    /// soltando lo que tenía para poner otra cosa.
     Cleared,
 }
 
@@ -146,6 +147,8 @@ pub trait ClipboardBackend: Send + Sync {
     fn set(&self, mimes: Vec<String>, provider: Provider) -> Result<()>;
     /// Pulsa la combinación de pegar en la ventana activa.
     fn paste(&self, with_shift: bool) -> Result<()>;
+    /// Si ahora mismo no hay nada copiado.
+    fn is_empty(&self) -> bool;
     /// Identificador de la última aplicación activa.
     fn focused_app(&self) -> Option<String>;
 }
